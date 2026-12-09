@@ -1,0 +1,17 @@
+{
+  "name": "Mi Bodega",
+  "short_name": "Mi Bodega",
+  "description": "Caja, inventario, fiado y cierre de caja para tu bodega o mini mercado, en $ y Bs.",
+  "lang": "es-VE",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f3f8ef",
+  "theme_color": "#15803d",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

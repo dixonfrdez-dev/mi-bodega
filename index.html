@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="es-VE">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Mi Bodega</title>
+  <meta name="description" content="Caja, inventario, fiado y cierre de caja para tu bodega o mini mercado, en $ y Bs.">
+  <meta name="theme-color" content="#15803d">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Mi Bodega">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" href="icon-192.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <script>try{var T={mujer:"#ec4899",hombre:"#1e293b",lila:"#7c5a9e",ejecutivo:"#18181b"},e=localStorage.getItem("mb-estilo");if(T.hasOwnProperty(e)){document.documentElement.dataset.estilo=e;document.querySelector('meta[name="theme-color"]').content=T[e];}}catch(x){}</script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <div class="splash">
+      <img src="icon-192.png" alt="" width="72" height="72">
+      <p>Cargando…</p>
+    </div>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript><p style="padding:20px">Esta app necesita JavaScript activado.</p></noscript>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,301 @@
+// Mi Bodega — cálculos puros (sin Firebase ni pantalla), probados en node.
+export const TZ = "America/Caracas";
+export const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+export const r4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000;
+const num = (n) => (Number.isFinite(Number(n)) ? Number(n) : 0);
+export const EPS = 0.005; // medio centavo
+
+// ---------- números con coma ----------
+/** Lee números escritos con coma o punto. thousandsDot: en Bs "1.060,3" o "1.060" = mil sesenta */
+export function parseNum(raw, { thousandsDot = false } = {}) {
+  let s = String(raw ?? "").trim().replace(/\s|\$|bs/gi, "");
+  if (!s) return NaN;
+  if (s.includes(",")) {
+    s = s.replace(/\./g, "").replace(",", ".");
+    s = s.replace(/,/g, "");
+  } else if ((s.match(/\./g) || []).length > 1) {
+    s = s.replace(/\./g, "");
+  } else if (thousandsDot && /^\d{1,3}\.\d{3}$/.test(s)) {
+    s = s.replace(".", "");
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+// ---------- fechas (hora de Venezuela) ----------
+export const dayKey = (ms) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+export function weekStartKey(ms) {
+  const [y, m, d] = dayKey(ms).split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() - ((dt.getUTCDay() + 6) % 7)); // lunes
+  return dt.toISOString().slice(0, 10);
+}
+export function inPeriod(ms, period, now = Date.now()) {
+  if (period === "todo") return true;
+  if (ms == null) return false;
+  const k = dayKey(ms), today = dayKey(now);
+  if (period === "hoy") return k === today;
+  if (period === "semana") return k >= weekStartKey(now) && k <= today;
+  if (period === "mes") return k.slice(0, 7) === today.slice(0, 7);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(period)) return k === period; // un día exacto
+  return true;
+}
+
+// ---------- métodos de pago ----------
+export const METHODS = {
+  efectivo_usd: { label: "Efectivo $", cur: "USD", icon: "💵", cash: true },
+  efectivo_bs: { label: "Efectivo Bs", cur: "VES", icon: "💴", cash: true },
+  pago_movil: { label: "Pago Móvil", cur: "VES", icon: "📱" },
+  punto: { label: "Punto de venta", cur: "VES", icon: "💳" },
+  biopago: { label: "Biopago", cur: "VES", icon: "👆" },
+  transferencia: { label: "Transferencia", cur: "VES", icon: "🏦" },
+  zelle: { label: "Zelle", cur: "USD", icon: "🇺🇸" },
+};
+export const METHOD_KEYS = Object.keys(METHODS);
+export const curOf = (m) => METHODS[m]?.cur || "USD";
+export const UNITS = { unidad: "unidad", kg: "kg", paquete: "paquete" };
+
+/** Monto de un pago pasado a $. */
+export function payUsd(p, tasa) {
+  const a = num(p?.amount);
+  if (curOf(p?.method) === "USD") return a;
+  return tasa > 0 ? a / tasa : 0;
+}
+
+// ---------- productos ----------
+/** Precio de venta de un producto con la tasa: { usd, bs, fixedBs } */
+export function unitPrice(p, tasa) {
+  const fixed = num(p?.priceBs) > 0 && p?.bsFijo === true;
+  if (fixed) return { usd: tasa > 0 ? num(p.priceBs) / tasa : 0, bs: num(p.priceBs), fixedBs: true };
+  const usd = num(p?.price);
+  return { usd, bs: tasa > 0 ? usd * tasa : 0, fixedBs: false };
+}
+/** Margen sobre el precio de venta: (precio − costo) / precio */
+export function margin(cost, priceUsd) {
+  const c = num(cost), pr = num(priceUsd);
+  if (!(pr > 0)) return null;
+  return ((pr - c) / pr) * 100;
+}
+export const lowStock = (products) => products.filter((p) => num(p.minStock) > 0 && num(p.stock) <= num(p.minStock)).sort((a, b) => num(a.stock) - num(b.stock));
+
+/** Subir precios X% (todos o de una categoría). Devuelve [{ id, upd }] solo de los que cambian. */
+export function raisePrices(products, pct, category = null, { roundBs = true } = {}) {
+  const f = 1 + num(pct) / 100;
+  const out = [];
+  for (const p of products) {
+    if (category && (p.category || "") !== category) continue;
+    const upd = {};
+    if (num(p.price) > 0) upd.price = r2(num(p.price) * f);
+    if (num(p.priceBs) > 0) upd.priceBs = roundBs ? Math.round(num(p.priceBs) * f) : r2(num(p.priceBs) * f);
+    if (Object.keys(upd).length) out.push({ id: p.id, upd });
+  }
+  return out;
+}
+export const categories = (products) => [...new Set(products.map((p) => (p.category || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+/** Compra/reposición: suma stock y deja el último costo. */
+export function applyPurchase(product, qty, unitCost) {
+  return { stock: r4(num(product?.stock) + num(qty)), cost: r4(num(unitCost)) };
+}
+
+// ---------- carrito ----------
+/** lines: [{ productId, name, qty, usd, bs, cost, unit }] (usd/bs = precio unitario) */
+export function cartLine(product, qty, tasa) {
+  const u = unitPrice(product, tasa);
+  return { productId: product.id, name: product.name, unit: product.unit || "unidad", qty: num(qty), usd: r4(u.usd), bs: r2(u.bs), fixedBs: u.fixedBs, cost: r4(num(product.cost)) };
+}
+export function cartTotals(lines, tasa) {
+  let usd = 0, bs = 0, cost = 0, items = 0;
+  for (const l of lines) {
+    usd += l.qty * l.usd; cost += l.qty * l.cost; items += l.unit === "kg" ? 1 : l.qty;
+    bs += l.fixedBs ? l.qty * l.bs : l.qty * l.usd * (tasa > 0 ? tasa : 0);
+  }
+  return { usd: r2(usd), bs: r2(bs), cost: r4(cost), profit: r2(usd - cost), items };
+}
+/** Agrega (o suma) un producto al carrito. */
+export function addToCart(lines, product, qty, tasa) {
+  const i = lines.findIndex((l) => l.productId === product.id);
+  if (i >= 0) { const c = [...lines]; c[i] = { ...c[i], qty: r4(c[i].qty + num(qty)) }; return c; }
+  return [...lines, cartLine(product, qty, tasa)];
+}
+export function setQty(lines, productId, qty) {
+  return lines.map((l) => (l.productId === productId ? { ...l, qty: r4(num(qty)) } : l)).filter((l) => l.qty > 0);
+}
+/** Cuánto descuenta del inventario la venta: { productId: qty } */
+export function stockDelta(lines) {
+  const d = {};
+  for (const l of lines) d[l.productId] = r4((d[l.productId] || 0) + num(l.qty));
+  return d;
+}
+/** Productos que se quedarían en negativo */
+export function stockProblems(lines, products) {
+  const by = Object.fromEntries(products.map((p) => [p.id, p]));
+  return Object.entries(stockDelta(lines)).filter(([id, q]) => by[id] && num(by[id].stock) < q - 1e-9).map(([id, q]) => ({ id, name: by[id].name, stock: num(by[id].stock), need: q }));
+}
+
+/**
+ * Cobro con pago dividido.
+ * payments: [{ method, amount }] en la moneda del método. fiado: true para dejar el resto fiado.
+ * Devuelve pagado, resto, vuelto ($ y Bs) y si se puede cerrar la venta.
+ */
+export function settle(totalUsd, payments, tasa, { fiado = false } = {}) {
+  const paidUsd = payments.reduce((a, p) => a + payUsd(p, tasa), 0);
+  const diff = paidUsd - totalUsd;
+  const rest = diff < -EPS ? -diff : 0;
+  const change = diff > EPS ? diff : 0;
+  const fiadoUsd = fiado ? r2(rest) : 0;
+  return {
+    paidUsd: r2(paidUsd), restUsd: r2(rest), restBs: tasa > 0 ? r2(rest * tasa) : 0,
+    changeUsd: r2(change), changeBs: tasa > 0 ? r2(change * tasa) : 0,
+    fiadoUsd, ok: rest <= EPS || fiado,
+  };
+}
+/** Vuelto: si se da en Bs, cuánto es; si en $, cuánto. */
+export function vueltoIn(changeUsd, cur, tasa) {
+  return cur === "VES" ? r2(changeUsd * (tasa > 0 ? tasa : 0)) : r2(changeUsd);
+}
+
+/** Arma el documento de venta (lo que se guarda). */
+export function buildSale({ lines, payments, tasa, fiado = false, customer = null, vueltoCur = "USD", vueltoMethod = null, at = Date.now() }) {
+  const t = cartTotals(lines, tasa);
+  const st = settle(t.usd, payments, tasa, { fiado });
+  if (!lines.length) throw new Error("El carrito está vacío.");
+  if (!st.ok) throw new Error("Falta por cobrar.");
+  if (st.fiadoUsd > 0 && !customer) throw new Error("Elige a quién le fías.");
+  const vm = vueltoMethod || (vueltoCur === "VES" ? "efectivo_bs" : "efectivo_usd");
+  return {
+    at, tasa: tasa || null,
+    items: lines.map((l) => ({ productId: l.productId, name: l.name, unit: l.unit, qty: l.qty, usd: l.usd, bs: l.bs, fixedBs: !!l.fixedBs, cost: l.cost })),
+    totalUsd: t.usd, totalBs: t.bs, costUsd: t.cost, profitUsd: t.profit,
+    payments: payments.filter((p) => num(p.amount) > 0).map((p) => ({ method: p.method, amount: r2(p.amount), cur: curOf(p.method), usd: r4(payUsd(p, tasa)) })),
+    fiadoUsd: st.fiadoUsd,
+    customerId: st.fiadoUsd > 0 ? customer.id : null, customerName: st.fiadoUsd > 0 ? customer.name : null,
+    change: st.changeUsd > 0 ? { usd: st.changeUsd, cur: curOf(vm), method: vm, amount: vueltoIn(st.changeUsd, curOf(vm), tasa) } : null,
+  };
+}
+
+// ---------- fiado ----------
+export function debts(customers = [], sales = [], abonos = []) {
+  const d = {};
+  for (const c of customers) d[c.id] = { id: c.id, name: c.name, phone: c.phone || "", fiado: 0, paid: 0, balance: 0, last: 0 };
+  const get = (id, name) => d[id] || (d[id] = { id, name: name || "Cliente", phone: "", fiado: 0, paid: 0, balance: 0, last: 0 });
+  for (const s of sales) if (num(s.fiadoUsd) > 0 && s.customerId) { const x = get(s.customerId, s.customerName); x.fiado += num(s.fiadoUsd); x.last = Math.max(x.last, s.at || 0); }
+  for (const a of abonos) if (a.customerId) { const x = get(a.customerId, a.customerName); x.paid += num(a.usd); x.last = Math.max(x.last, a.at || 0); }
+  for (const x of Object.values(d)) { x.fiado = r2(x.fiado); x.paid = r2(x.paid); x.balance = r2(x.fiado - x.paid); }
+  return d;
+}
+/** Abono: monto en su moneda → $ */
+export function buildAbono({ customer, method, amount, tasa, at = Date.now() }) {
+  const usd = payUsd({ method, amount }, tasa);
+  if (!(usd > 0)) throw new Error("Escribe cuánto pagó.");
+  return { at, customerId: customer.id, customerName: customer.name, method, cur: curOf(method), amount: r2(amount), usd: r4(usd), tasa: tasa || null };
+}
+export function cobroMessage({ negocio = "la bodega", name, balanceUsd, tasa, tasaLabel = "tasa BCV" }) {
+  const b = r2(balanceUsd);
+  const usdS = "$" + b.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const bsS = tasa > 0 ? ` (Bs ${(b * tasa).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} a ${tasaLabel} de hoy)` : "";
+  return `Hola ${name}, te escribo de ${negocio}. Tienes pendiente ${usdS}${bsS}. Cuando puedas me avisas para abonar. ¡Gracias! 🙏`;
+}
+
+// ---------- gastos ----------
+export function buildGasto({ concept, method, amount, tasa, at = Date.now() }) {
+  if (!String(concept || "").trim()) throw new Error("Escribe en qué gastaste.");
+  const usd = payUsd({ method, amount }, tasa);
+  if (!(usd > 0)) throw new Error("Escribe el monto.");
+  return { at, concept: String(concept).trim(), method, cur: curOf(method), amount: r2(amount), usd: r4(usd), tasa: tasa || null };
+}
+
+// ---------- cierre de caja ----------
+/**
+ * Totales de un día (o período): por método, ganancia, fiado, abonos, gastos y efectivo esperado.
+ * fondo: { usd, bs } con que arrancó la caja.
+ */
+export function cierre({ sales = [], abonos = [], gastos = [] }, period, { now = Date.now(), fondo = { usd: 0, bs: 0 } } = {}) {
+  const byMethod = {};
+  for (const k of METHOD_KEYS) byMethod[k] = { amount: 0, usd: 0, n: 0 };
+  let venta = 0, venBs = 0, costo = 0, nSales = 0, fiado = 0, abonosUsd = 0, gastosUsd = 0, items = 0;
+  const cash = { USD: num(fondo.usd), VES: num(fondo.bs) };
+  const abByMethod = {}, gaByMethod = {};
+  for (const s of sales) if (inPeriod(s.at, period, now)) {
+    nSales++; venta += num(s.totalUsd); venBs += num(s.totalBs); costo += num(s.costUsd); fiado += num(s.fiadoUsd);
+    for (const it of s.items || []) items += it.unit === "kg" ? 1 : num(it.qty);
+    for (const p of s.payments || []) {
+      const m = byMethod[p.method] || (byMethod[p.method] = { amount: 0, usd: 0, n: 0 });
+      m.amount += num(p.amount); m.usd += num(p.usd); m.n++;
+      if (METHODS[p.method]?.cash) cash[curOf(p.method)] += num(p.amount);
+    }
+    if (s.change && num(s.change.amount) > 0) {
+      const vm = s.change.method || (s.change.cur === "VES" ? "efectivo_bs" : "efectivo_usd");
+      const m = byMethod[vm] || (byMethod[vm] = { amount: 0, usd: 0, n: 0 });
+      m.amount -= num(s.change.amount); m.usd -= num(s.change.usd);
+      if (METHODS[vm]?.cash) cash[curOf(vm)] -= num(s.change.amount);
+    }
+  }
+  for (const a of abonos) if (inPeriod(a.at, period, now)) {
+    abonosUsd += num(a.usd);
+    const m = abByMethod[a.method] || (abByMethod[a.method] = { amount: 0, usd: 0, n: 0 });
+    m.amount += num(a.amount); m.usd += num(a.usd); m.n++;
+    if (METHODS[a.method]?.cash) cash[curOf(a.method)] += num(a.amount);
+  }
+  for (const g of gastos) if (inPeriod(g.at, period, now)) {
+    gastosUsd += num(g.usd);
+    const m = gaByMethod[g.method] || (gaByMethod[g.method] = { amount: 0, usd: 0, n: 0 });
+    m.amount += num(g.amount); m.usd += num(g.usd); m.n++;
+    if (METHODS[g.method]?.cash) cash[curOf(g.method)] -= num(g.amount);
+  }
+  for (const o of [byMethod, abByMethod, gaByMethod]) for (const m of Object.values(o)) { m.amount = r2(m.amount); m.usd = r2(m.usd); }
+  const bruta = venta - costo;
+  return {
+    period, nSales, items: r4(items), ventaUsd: r2(venta), ventaBs: r2(venBs), costoUsd: r2(costo),
+    gananciaBruta: r2(bruta), gastosUsd: r2(gastosUsd), gananciaNeta: r2(bruta - gastosUsd),
+    fiadoUsd: r2(fiado), abonosUsd: r2(abonosUsd), byMethod, abByMethod, gaByMethod,
+    esperado: { usd: r2(cash.USD), bs: r2(cash.VES) },
+  };
+}
+/** Diferencia entre lo contado y lo esperado (positivo = sobra). */
+export function diferencia(esperado, contado) {
+  return { usd: r2(num(contado?.usd) - num(esperado?.usd)), bs: r2(num(contado?.bs) - num(esperado?.bs)) };
+}
+export function textoCierre(C, { negocio = "Mi Bodega", dia = "", tasa = 0, contado = null } = {}) {
+  const $ = (n) => "$" + r2(n).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const B = (n) => "Bs " + r2(n).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const lines = [`🏪 ${negocio} · Cierre de caja ${dia}`, `Ventas: ${C.nSales} · ${$(C.ventaUsd)}${tasa > 0 ? ` (${B(C.ventaUsd * tasa)})` : ""}`,
+    `Ganancia: ${$(C.gananciaBruta)} − gastos ${$(C.gastosUsd)} = ${$(C.gananciaNeta)}`];
+  for (const [k, m] of Object.entries(C.byMethod)) if (Math.abs(m.amount) > EPS) lines.push(`${METHODS[k]?.label || k}: ${curOf(k) === "USD" ? $(m.amount) : B(m.amount)}`);
+  if (C.fiadoUsd > 0) lines.push(`Fiado: ${$(C.fiadoUsd)}`);
+  if (C.abonosUsd > 0) lines.push(`Abonos cobrados: ${$(C.abonosUsd)}`);
+  lines.push(`Efectivo esperado: ${$(C.esperado.usd)} y ${B(C.esperado.bs)}`);
+  if (contado) { const d = diferencia(C.esperado, contado); lines.push(`Contado: ${$(contado.usd)} y ${B(contado.bs)} · Diferencia: ${d.usd >= 0 ? "+" : ""}${$(d.usd)} / ${d.bs >= 0 ? "+" : ""}${B(d.bs)}`); }
+  return lines.join("\n");
+}
+
+// ---------- reportes ----------
+export function report({ products = [], sales = [], gastos = [] }, period, now = Date.now()) {
+  const per = {};
+  let venta = 0, costo = 0, gast = 0, n = 0;
+  for (const s of sales) if (inPeriod(s.at, period, now)) {
+    n++; venta += num(s.totalUsd); costo += num(s.costUsd);
+    for (const it of s.items || []) {
+      const x = per[it.productId] || (per[it.productId] = { id: it.productId, name: it.name, qty: 0, venta: 0, ganancia: 0 });
+      x.qty += num(it.qty); x.venta += num(it.qty) * num(it.usd); x.ganancia += num(it.qty) * (num(it.usd) - num(it.cost));
+    }
+  }
+  for (const g of gastos) if (inPeriod(g.at, period, now)) gast += num(g.usd);
+  const list = Object.values(per).map((x) => ({ ...x, qty: r4(x.qty), venta: r2(x.venta), ganancia: r2(x.ganancia) }));
+  const top = [...list].sort((a, b) => b.venta - a.venta).slice(0, 10);
+  const topGan = [...list].sort((a, b) => b.ganancia - a.ganancia).slice(0, 5);
+  const sold = new Set(list.map((x) => x.id));
+  const sinMov = products.filter((p) => !sold.has(p.id) && num(p.stock) > 0).map((p) => ({ id: p.id, name: p.name, stock: num(p.stock), valor: r2(num(p.stock) * num(p.cost)) })).sort((a, b) => b.valor - a.valor);
+  return { n, ventaUsd: r2(venta), costoUsd: r2(costo), gananciaBruta: r2(venta - costo), gastosUsd: r2(gast), gananciaNeta: r2(venta - costo - gast), top, topGan, sinMov };
+}
+/** Valor del inventario (al costo y a precio de venta). */
+export function inventoryValue(products, tasa) {
+  let cost = 0, sale = 0;
+  for (const p of products) { const s = Math.max(0, num(p.stock)); cost += s * num(p.cost); sale += s * unitPrice(p, tasa).usd; }
+  return { cost: r2(cost), sale: r2(sale) };
+}
+export function searchProducts(products, q) {
+  const t = String(q || "").trim().toLowerCase();
+  if (!t) return products;
+  return products.filter((p) => (p.name || "").toLowerCase().includes(t) || (p.category || "").toLowerCase().includes(t) || (p.barcode && String(p.barcode) === t));
+}
