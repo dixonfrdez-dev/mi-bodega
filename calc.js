@@ -175,15 +175,51 @@ export function buildSale({ lines, payments, tasa, fiado = false, customer = nul
 }
 
 // ---------- fiado ----------
-export function debts(customers = [], sales = [], abonos = []) {
+/** base = { asOf, c: { idCliente: { f: fiado$, p: abonado$ } } } — totales de todo lo anterior a asOf
+ *  (así la app solo escucha lo reciente y las deudas siguen exactas). */
+export function debts(customers = [], sales = [], abonos = [], base = null) {
   const d = {};
   for (const c of customers) d[c.id] = { id: c.id, name: c.name, phone: c.phone || "", fiado: 0, paid: 0, balance: 0, last: 0 };
   const get = (id, name) => d[id] || (d[id] = { id, name: name || "Cliente", phone: "", fiado: 0, paid: 0, balance: 0, last: 0 });
+  const asOf = base ? num(base.asOf) : -Infinity;
+  if (base && base.c) for (const [id, v] of Object.entries(base.c)) { if (!d[id] && !(num(v?.f) - num(v?.p) > 0.004)) continue; const x = get(id, v?.n); x.fiado += num(v?.f); x.paid += num(v?.p); }
+  sales = sales.filter((s) => !(num(s.at) < asOf)); abonos = abonos.filter((a) => !(num(a.at) < asOf));
   for (const s of sales) if (num(s.fiadoUsd) > 0 && s.customerId) { const x = get(s.customerId, s.customerName); x.fiado += num(s.fiadoUsd); x.last = Math.max(x.last, s.at || 0); }
   for (const a of abonos) if (a.customerId) { const x = get(a.customerId, a.customerName); x.paid += num(a.usd); x.last = Math.max(x.last, a.at || 0); }
   for (const x of Object.values(d)) { x.fiado = r2(x.fiado); x.paid = r2(x.paid); x.balance = r2(x.fiado - x.paid); }
   return d;
 }
+/** Suma a la base las ventas fiadas y abonos con base.asOf <= at < newAsOf. */
+export function addToBase(base, sales = [], abonos = [], newAsOf) {
+  const from = base ? num(base.asOf) : 0, c = {};
+  for (const [id, v] of Object.entries(base?.c || {})) c[id] = { f: num(v?.f), p: num(v?.p), ...(v?.n ? { n: v.n } : {}) };
+  const inR = (x) => num(x.at) >= from && num(x.at) < newAsOf;
+  for (const s of sales) if (num(s.fiadoUsd) > 0 && s.customerId && inR(s)) { const x = c[s.customerId] || (c[s.customerId] = { f: 0, p: 0 }); x.f = r4(x.f + num(s.fiadoUsd)); if (s.customerName) x.n = s.customerName; }
+  for (const a of abonos) if (a.customerId && inR(a)) { const x = c[a.customerId] || (c[a.customerId] = { f: 0, p: 0 }); x.p = r4(x.p + num(a.usd)); if (a.customerName && !x.n) x.n = a.customerName; }
+  return { asOf: newAsOf, c };
+}
+/** Desde cuándo escucha la app en vivo: el inicio de la semana (lunes) o ayer, lo que sea antes (hora de Venezuela).
+ *  Así «Hoy», «Semana» y el cierre de hoy/ayer salen sin leer el historial; lo demás se carga a pedido. */
+export const keyMs = (key) => Date.parse(key + "T00:00:00-04:00");
+export function windowStart(now = Date.now()) {
+  return Math.min(keyMs(weekStartKey(now)), keyMs(dayKey(now - 864e5)));
+}
+/** Desde qué momento hacen falta datos para un período de reporte (0 = todo). */
+export function periodStart(period, now = Date.now()) {
+  const today = dayKey(now);
+  if (period === "todo") return 0;
+  if (period === "hoy") return keyMs(today);
+  if (period === "semana") return keyMs(weekStartKey(now));
+  if (period === "mes") return keyMs(today.slice(0, 7) + "-01");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(period)) return keyMs(period);
+  return 0;
+}
+/** Une historial completo (cargado una vez) con lo reciente en vivo (lo reciente manda). */
+export function mergeHist(full, live, cutoff) {
+  if (!full) return live;
+  return [...full.filter((x) => !(num(x.at) >= cutoff)), ...live];
+}
+
 /** Abono: monto en su moneda → $ */
 export function buildAbono({ customer, method, amount, tasa, at = Date.now() }) {
   const usd = payUsd({ method, amount }, tasa);

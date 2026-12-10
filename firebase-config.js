@@ -1,9 +1,9 @@
-// Datos de la app web de Firebase (proyecto cuentas-de-ventas-60c17)
+// Datos de la app web de Firebase (proyecto propio mi-bodega-ff946, plan Spark gratis)
 export const firebaseConfig = {
-  apiKey: "AIzaSyC5AJmm7tKaC_rxfBZA-cvtKke1fmgdxqU",
-  authDomain: "cuentas-de-ventas-60c17.firebaseapp.com",
-  projectId: "cuentas-de-ventas-60c17",
-  storageBucket: "cuentas-de-ventas-60c17.firebasestorage.app",
-  messagingSenderId: "147044743970",
-  appId: "1:147044743970:web:64cfcd759c9adf8746437b"
+  apiKey: "AIzaSyB3UDFT6MvGA4PKMbe2EbZnFpsryiPLw8U",
+  authDomain: "mi-bodega-ff946.firebaseapp.com",
+  projectId: "mi-bodega-ff946",
+  storageBucket: "mi-bodega-ff946.firebasestorage.app",
+  messagingSenderId: "889017027964",
+  appId: "1:889017027964:web:3f1b50f04881b961f068f9"
 };

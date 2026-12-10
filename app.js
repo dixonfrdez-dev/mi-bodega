@@ -11,6 +11,9 @@ const APP_NAME = "Mi Bodega";
 const SDK = "https://www.gstatic.com/firebasejs/10.14.1";
 const XLSX_URL = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
 const COLS = ["products", "sales", "customers", "abonos", "purchases", "suppliers", "gastos", "cierres"];
+// Colecciones que crecen todos los días: en vivo solo se escucha lo reciente (desde el inicio del mes/semana).
+// Lo viejo se carga una sola vez cuando hace falta (reporte «Todo», respaldo, días viejos, historial de un cliente).
+const GROW = ["sales", "abonos", "purchases", "gastos", "cierres"];
 
 const $app = document.getElementById("app");
 const $modal = document.getElementById("modal-root");
@@ -49,12 +52,59 @@ const S = {
   period: "hoy", tab: "caja", q: "", prodQ: "", prodCat: "", unsub: [], adminUsers: [], adminUnsub: null, deferredPrompt: null,
   cart: (() => { try { return JSON.parse(localStorage.getItem("mb-cart") || "[]"); } catch { return []; } })(),
   pago: P.cleanPago(null), pagoPrice: null,
+  cutoff: 0, base: null, old: {}, oldFrom: {}, oldLoading: false, custHist: {},
 };
 const saveCart = () => { try { localStorage.setItem("mb-cart", JSON.stringify(S.cart)); } catch {} };
 const money = (n) => `${usd(n)}${S.tasa > 0 ? ` · ${bs(n * S.tasa)}` : ""}`;
 const bsOnly = (n) => (S.tasa > 0 ? bs(n * S.tasa) : "Pon la tasa para ver Bs");
 const negocio = () => S.negocio || APP_NAME;
 const prodById = (id) => S.data.products.find((p) => p.id === id);
+// ---------- historial: lo reciente en vivo + lo viejo a pedido ----------
+const baseReady = () => !!(S.base && S.base.asOf >= S.cutoff);
+const hist = (col) => C.mergeHist(S.old[col], S.data[col], S.cutoff);
+const debtsNow = () => C.debts(S.data.customers, S.data.sales, S.data.abonos, baseReady() ? S.base : null);
+const covered = (from, cols) => cols.every((c) => (S.oldFrom[c] ?? S.cutoff) <= from);
+const oldP = {}, oldFail = {};
+/** Carga a pedido lo anterior a la ventana en vivo, desde «from» (0 = todo), una sola vez por tramo. */
+function loadOld(from, cols = GROW) {
+  from = Math.max(0, from || 0);
+  if (from >= S.cutoff || covered(from, cols)) return Promise.resolve();
+  const key = from + ":" + cols.join(",");
+  if (oldP[key]) return oldP[key];
+  if (Date.now() - (oldFail[key] || 0) < 60000) return Promise.reject(new Error("reintenta luego")); // sin internet: no insistir en cada pantalla
+  const { F } = S.fb, uid = S.user.uid; S.oldLoading = true; scheduleRender();
+  oldP[key] = Promise.all(cols.filter((c) => (S.oldFrom[c] ?? S.cutoff) > from).map((c) => {
+    const to = S.oldFrom[c] ?? S.cutoff;
+    return F.getDocs(F.query(userCol(c), ...(from > 0 ? [F.where("at", ">=", from)] : []), F.where("at", "<", to))).then((qs) => {
+      if (S.user?.uid !== uid) return;
+      const have = new Set((S.old[c] || []).map((x) => x.id));
+      S.old[c] = [...(S.old[c] || []), ...qs.docs.map((d) => ({ id: d.id, ...d.data() })).filter((x) => !have.has(x.id))];
+      S.oldFrom[c] = Math.min(S.oldFrom[c] ?? S.cutoff, from);
+    });
+  }))
+    .catch((e) => { console.error(e); oldFail[key] = Date.now(); toast("No se pudo cargar el historial (¿sin internet?)"); throw e; })
+    .finally(() => { delete oldP[key]; S.oldLoading = Object.keys(oldP).length > 0; scheduleRender(); });
+  return oldP[key];
+}
+const loadFull = () => loadOld(0, GROW);
+const dropOld = (col, id) => { if (S.old[col]) S.old[col] = S.old[col].filter((x) => x.id !== id); };
+/** Totales de fiado/abonos anteriores a la ventana en vivo, guardados en settings.base. */
+let baseBusy = false;
+async function ensureBase() {
+  if (baseBusy || baseReady() || !S.user || !canUse()) return;
+  baseBusy = true;
+  const { F } = S.fb, from = S.base ? Number(S.base.asOf) || 0 : 0, to = S.cutoff, uid = S.user.uid;
+  try {
+    const get = F.getDocsFromServer || F.getDocs; // del servidor: el caché del teléfono ya no tiene lo viejo completo
+    const q = (c) => F.query(userCol(c), ...(from > 0 ? [F.where("at", ">=", from)] : []), F.where("at", "<", to));
+    const [qs, qa] = await Promise.all([get(q("sales")), get(q("abonos"))]);
+    if (S.user?.uid !== uid) return;
+    const nb = C.addToBase(S.base, qs.docs.map((d) => ({ id: d.id, ...d.data() })), qa.docs.map((d) => ({ id: d.id, ...d.data() })), to);
+    S.base = nb; scheduleRender();
+    if (!readOnly()) F.setDoc(settingsRef(), { base: nb }, { mergeFields: ["base"] }).catch(() => {});
+  } catch (e) { console.warn("base fiado", e); }
+  finally { baseBusy = false; }
+}
 const userCol = (col) => S.fb.F.collection(S.fb.db, ROOT, S.user.uid, col);
 const userDoc = (col, id) => S.fb.F.doc(S.fb.db, ROOT, S.user.uid, col, id);
 const settingsRef = () => S.fb.F.doc(S.fb.db, ROOT, S.user.uid, "settings", "main");
@@ -235,8 +285,10 @@ function startDataIfAllowed() {
   stopData();
   if (!canUse()) return;
   const { db, F } = S.fb, uid = S.user.uid;
+  S.cutoff = C.windowStart(Date.now()); S.old = {}; S.oldFrom = {}; S.custHist = {}; S.base = null;
   for (const col of COLS) {
-    dataUnsub.push(F.onSnapshot(F.collection(db, ROOT, uid, col), (qs) => {
+    const ref = GROW.includes(col) ? F.query(F.collection(db, ROOT, uid, col), F.where("at", ">=", S.cutoff)) : F.collection(db, ROOT, uid, col);
+    dataUnsub.push(F.onSnapshot(ref, (qs) => {
       S.data[col] = qs.docs.map((d) => ({ id: d.id, ...d.data() }));
       scheduleRender();
     }, (e) => { console.error(col, e); toast("Sin permiso para leer datos: " + (e.code || "")); }));
@@ -251,6 +303,8 @@ function startDataIfAllowed() {
     S.manualTasa = Number(d.manualTasa) || 0;
     S.negocio = String(d.negocio || "");
     S.fondo = { usd: Number(d.fondo?.usd) || 0, bs: Number(d.fondo?.bs) || 0 };
+    if (d.base && typeof d.base === "object" && Number.isFinite(Number(d.base.asOf)) && (!S.base || Number(d.base.asOf) >= S.base.asOf)) S.base = { asOf: Number(d.base.asOf), c: d.base.c || {} };
+    ensureBase();
     if (Object.prototype.hasOwnProperty.call(ESTILOS, d.estilo) && d.estilo !== estilo) applyEstilo(d.estilo);
     if (S.rateSource !== "manual" && (!rateInit || prevSrc !== S.rateSource)) refreshRate();
     rateInit = true;
@@ -582,9 +636,9 @@ function viewProductos() {
 // ---------- FIADO ----------
 function viewFiado() {
   const hid = new Set(S.data.customers.filter((c) => c.hidden).map((c) => c.id));
-  const d = Object.values(C.debts(S.data.customers, S.data.sales, S.data.abonos)).filter((x) => !(hid.has(x.id) && x.balance <= 0.004)).sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name));
+  const d = Object.values(debtsNow()).filter((x) => !(hid.has(x.id) && x.balance <= 0.004)).sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name));
   const total = d.reduce((a, x) => a + Math.max(0, x.balance), 0);
-  return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) + " a la tasa de hoy" : ""}</div></div>
+  return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) + " a la tasa de hoy" : ""}</div>${baseReady() ? "" : `<div class="sub">⏳ Sumando fiados de meses anteriores… (necesita internet)</div>`}</div>
   <div class="card"><div class="cart-h"><h2>📒 Clientes</h2><button class="btn small" data-act="cliente-nuevo">+ Cliente</button></div>
   ${d.length ? `<div class="list">${d.map((x) => `<div class="row tap ${x.balance > 0.004 ? "fiado" : "sale"}" data-act="cliente" data-id="${esc(x.id)}">
     <div class="l"><div class="t">${esc(x.name)}</div><div class="s">Fiado ${usd(x.fiado)} · abonó ${usd(x.paid)}</div></div>
@@ -595,11 +649,15 @@ function viewFiado() {
 // ---------- REPORTES ----------
 function viewReportes() {
   const per = { hoy: "Hoy", semana: "Semana", mes: "Mes", todo: "Todo" };
-  const R = C.report(S.data, S.period);
-  const K = C.cierre({ sales: S.data.sales, abonos: S.data.abonos, gastos: S.data.gastos }, S.period);
+  const from = C.periodStart(S.period), RC = ["sales", "abonos", "gastos"];
+  const need = from < S.cutoff && !covered(from, RC);
+  if (need) loadOld(from, RC).catch(() => {});
+  const src = { products: S.data.products, sales: hist("sales"), abonos: hist("abonos"), gastos: hist("gastos") };
+  const R = C.report(src, S.period);
+  const K = C.cierre({ sales: src.sales, abonos: src.abonos, gastos: src.gastos }, S.period);
   return `<div class="card hero">
     <div class="chips">${Object.entries(per).map(([k, l]) => `<button class="chip ${S.period === k ? "on" : ""}" data-act="period" data-p="${k}">${l}</button>`).join("")}</div>
-    <div class="label">Ganancia neta · ${per[S.period]}</div>
+    <div class="label">Ganancia neta · ${per[S.period]}</div>${need ? `<div class="sub">${S.oldLoading ? "⏳ Cargando ventas anteriores…" : "Sin internet: faltan días anteriores."}</div>` : ""}
     <div class="big">${usd(R.gananciaNeta)}</div><div class="sub">${S.tasa > 0 ? bs(R.gananciaNeta * S.tasa) : ""}</div>
   </div>
   <button class="btn big-btn" data-act="cierre">🧮 Cierre de caja de hoy</button><div class="gap"></div>
@@ -614,7 +672,7 @@ function viewReportes() {
   <div class="card"><h3>💳 Cobrado por método</h3>${methodRows(K.byMethod)}</div>
   <div class="card"><h3>🏆 Lo que más se vende</h3>${R.top.length ? `<div class="list">${R.top.map((x, i) => `<div class="row"><div class="l"><div class="t">${i + 1}. ${esc(x.name)}</div><div class="s">${qtyFmt(x.qty)} vendidos</div></div><div class="r"><div class="a">${usd(x.venta)}</div><div class="s green">+${usd(x.ganancia)}</div></div></div>`).join("")}</div>` : `<div class="empty">Sin ventas en este período.</div>`}</div>
   <div class="card"><h3>💤 Sin movimiento en este período</h3>${R.sinMov.length ? `<div class="list">${R.sinMov.slice(0, 15).map((x) => `<div class="row"><div class="l"><div class="t">${esc(x.name)}</div><div class="s">${qtyFmt(x.stock)} en stock</div></div><div class="r"><div class="a">${usd(x.valor)}</div><div class="s">parado</div></div></div>`).join("")}</div>${R.sinMov.length > 15 ? `<p class="note">y ${R.sinMov.length - 15} más.</p>` : ""}` : `<div class="empty">Todo se movió 👏</div>`}</div>
-  <div class="card"><h3>🧾 Ventas</h3><p class="note">Toca una venta para verla o anularla.</p>${salesList(S.data.sales.filter((s) => C.inPeriod(s.at, S.period)), 40)}</div>`;
+  <div class="card"><h3>🧾 Ventas</h3><p class="note">Toca una venta para verla o anularla.</p>${salesList(src.sales.filter((s) => C.inPeriod(s.at, S.period)), 40)}</div>`;
 }
 function methodRows(byMethod) {
   const rows = Object.entries(byMethod).filter(([, m]) => Math.abs(m.amount) > 0.004);
@@ -624,8 +682,10 @@ function methodRows(byMethod) {
 
 // ---------- MÁS ----------
 function viewMas() {
-  const gHoy = S.data.gastos.filter((g) => C.inPeriod(g.at, "mes")).sort((a, b) => b.at - a.at);
-  const comp = [...S.data.purchases].sort((a, b) => b.at - a.at).slice(0, 5);
+  const ms = C.periodStart("mes");
+  if (ms < S.cutoff && !covered(ms, ["gastos", "purchases"])) loadOld(ms, ["gastos", "purchases"]).catch(() => {});
+  const gHoy = hist("gastos").filter((g) => C.inPeriod(g.at, "mes")).sort((a, b) => b.at - a.at);
+  const comp = [...hist("purchases")].sort((a, b) => b.at - a.at).slice(0, 5);
   const p = plan();
   return `<div class="card"><h2>🏪 Tu negocio</h2>
     <label class="f" for="m-neg">Nombre (sale en los resúmenes y cobros)</label>
@@ -865,7 +925,7 @@ function sheetCobrar() {
   });
 }
 function sheetVentaVer(id) {
-  const s = S.data.sales.find((x) => x.id === id); if (!s) return;
+  const s = S.data.sales.find((x) => x.id === id) || (S.old.sales || []).find((x) => x.id === id) || Object.values(S.custHist).flatMap((h) => h.sales).find((x) => x.id === id); if (!s) return;
   openSheet("🧾 Venta", `<div class="s">${whenFmt(s.at)}${s.tasa ? ` · tasa ${bs(s.tasa)}` : ""}</div>
     <div class="list">${(s.items || []).map((i) => `<div class="row"><div class="l"><div class="t">${esc(i.name)}</div><div class="s">${qtyFmt(i.qty)}${i.unit === "kg" ? " kg" : ""} × ${usd(i.usd)}</div></div><div class="r"><div class="a">${usd(i.qty * i.usd)}</div></div></div>`).join("")}</div>
     <div class="kv"><span>Total</span><b>${usd(s.totalUsd)}${s.totalBs ? " · " + bs(s.totalBs) : ""}</b></div>
@@ -880,6 +940,12 @@ function sheetVentaVer(id) {
     const { F } = S.fb, b = F.writeBatch(S.fb.db);
     b.delete(userDoc("sales", id));
     for (const [pid, q] of Object.entries(C.stockDelta(s.items || []))) if (prodById(pid)) b.update(userDoc("products", pid), { stock: F.increment(q) });
+    if (s.fiadoUsd > 0 && s.customerId && S.base && s.at < S.base.asOf) { // venta vieja: ya estaba sumada en la base
+      b.set(settingsRef(), { base: { c: { [s.customerId]: { f: F.increment(-s.fiadoUsd) } } } }, { merge: true });
+      const x = S.base.c[s.customerId]; if (x) x.f = C.r4((x.f || 0) - s.fiadoUsd);
+    }
+    dropOld("sales", id);
+    for (const h of Object.values(S.custHist)) h.sales = h.sales.filter((x) => x.id !== id);
     fire(b.commit(), "Venta anulada"); closeSheet();
   });
 }
@@ -897,35 +963,62 @@ function sheetClienteNuevo(cb = null) {
   });
 }
 function sheetCliente(id) {
-  const D = C.debts(S.data.customers, S.data.sales, S.data.abonos)[id]; if (!D) return;
+  const D = debtsNow()[id]; if (!D) return;
   const cust = S.data.customers.find((c) => c.id === id) || { id, name: D.name };
+  const H = custHistAll(id);
+  const hasOld = !!(S.base && S.base.c[id] && (S.base.c[id].f || S.base.c[id].p));
   const hist = [
-    ...S.data.sales.filter((s) => s.customerId === id && s.fiadoUsd > 0).map((s) => ({ at: s.at, t: "fiado", usd: s.fiadoUsd, txt: (s.items || []).map((i) => i.name).slice(0, 3).join(", "), id: s.id })),
-    ...S.data.abonos.filter((a) => a.customerId === id).map((a) => ({ at: a.at, t: "abono", usd: a.usd, txt: `${METHODS[a.method]?.label || a.method} ${inCur(a.amount, a.cur)}`, id: a.id })),
+    ...H.sales.filter((s) => s.fiadoUsd > 0).map((s) => ({ at: s.at, t: "fiado", usd: s.fiadoUsd, txt: (s.items || []).map((i) => i.name).slice(0, 3).join(", "), id: s.id })),
+    ...H.abonos.map((a) => ({ at: a.at, t: "abono", usd: a.usd, txt: `${METHODS[a.method]?.label || a.method} ${inCur(a.amount, a.cur)}`, id: a.id })),
   ].sort((a, b) => b.at - a.at);
   const msg = C.cobroMessage({ negocio: negocio(), name: cust.name, balanceUsd: D.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short });
   const wa = P.waLink(cust.phone, msg) || "https://wa.me/?text=" + encodeURIComponent(msg);
   openSheet(`📒 ${esc(cust.name)}`, `<div class="pay-total"><div class="label">${D.balance > 0.004 ? "Debe" : "Al día"}</div><div class="big ${D.balance > 0.004 ? "red" : "green"}">${usd(Math.max(0, D.balance))}</div><div class="sub">${S.tasa > 0 && D.balance > 0.004 ? bs(D.balance * S.tasa) + " a la tasa de hoy" : ""}</div></div>
     ${D.balance > 0.004 ? `<div class="two"><button class="btn" id="cl-ab">💵 Abonar</button><a class="btn sec" href="${esc(wa)}" target="_blank" rel="noopener">💬 Cobrar por WhatsApp</a></div>` : ""}
     <p class="note">${cust.phone ? "Tel: " + esc(cust.phone) : "Sin teléfono: el cobro se abre en WhatsApp para que elijas el contacto."} <button class="link" id="cl-ed">Editar</button></p>
-    <h3>Historial</h3>${hist.length ? `<div class="list">${hist.map((h) => `<div class="row ${h.t === "fiado" ? "fiado" : "sale"}"><div class="l"><div class="t">${h.t === "fiado" ? "Fiado" : "Abono"}</div><div class="s">${whenFmt(h.at)} · ${esc(h.txt)}${h.t === "abono" ? ` <button class="del" data-delab="${esc(h.id)}">borrar</button>` : ""}</div></div><div class="r"><div class="a ${h.t === "fiado" ? "red" : "green"}">${h.t === "fiado" ? "+" : "−"}${usd(h.usd)}</div></div></div>`).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}`);
+    <h3>Historial</h3>${hist.length ? `<div class="list">${hist.map((h) => `<div class="row ${h.t === "fiado" ? "fiado" : "sale"}"><div class="l"><div class="t">${h.t === "fiado" ? "Fiado" : "Abono"}</div><div class="s">${whenFmt(h.at)} · ${esc(h.txt)}${h.t === "abono" ? ` <button class="del" data-delab="${esc(h.id)}">borrar</button>` : ""}</div></div><div class="r"><div class="a ${h.t === "fiado" ? "red" : "green"}">${h.t === "fiado" ? "+" : "−"}${usd(h.usd)}</div></div></div>`).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}
+    ${hasOld && !S.custHist[id] ? `<button class="btn sec" id="cl-old">📜 Ver movimientos de meses anteriores</button>` : ""}`);
   on("cl-ab", () => sheetAbono(id));
+  on("cl-old", async () => { const b = document.getElementById("cl-old"); if (b) { b.disabled = true; b.textContent = "⏳ Cargando…"; } try { await loadCustHist(id); sheetCliente(id); } catch { toast("No se pudo cargar (¿sin internet?)"); if (b) { b.disabled = false; b.textContent = "📜 Ver movimientos de meses anteriores"; } } });
   on("cl-ed", () => {
     openSheet("✏️ Cliente", `<label class="f" for="ce-name">Nombre</label><input id="ce-name" class="in" value="${esc(cust.name)}"><label class="f" for="ce-phone">Teléfono</label><input id="ce-phone" class="in" type="tel" inputmode="tel" value="${esc(cust.phone || "")}"><button class="btn" id="ce-ok">Guardar</button><div class="gap"></div><button class="btn red-b" id="ce-del">🗑️ Borrar cliente</button>`);
     on("ce-del", () => {
       if (readOnly()) return sheetPago();
       if (D.balance > 0.004) { alert(`${cust.name} todavía debe ${usd(D.balance)}. Para borrarlo, primero regístrale el abono o anula sus ventas fiadas (Reportes → Ventas).`); return; }
       if (!confirm(`¿Borrar a ${cust.name} de tu lista de fiado? Las ventas y abonos ya hechos se quedan en tus reportes.`)) return;
-      const tieneHist = S.data.sales.some((s) => s.customerId === id && s.fiadoUsd > 0) || S.data.abonos.some((a) => a.customerId === id);
+      const tieneHist = hasOld || H.sales.some((s) => s.fiadoUsd > 0) || H.abonos.length > 0;
       fire(tieneHist ? S.fb.F.setDoc(userDoc("customers", id), { name: cust.name, phone: cust.phone || "", hidden: true }, { merge: true }) : S.fb.F.deleteDoc(userDoc("customers", id)), "Cliente borrado");
       closeSheet();
     });
     on("ce-ok", () => { if (readOnly()) return sheetPago(); const name = val("ce-name").trim() || cust.name; fire(S.fb.F.setDoc(userDoc("customers", id), { name, phone: val("ce-phone").trim() }, { merge: true }), "Guardado ✅"); closeSheet(); });
   });
-  document.querySelectorAll("[data-delab]").forEach((b) => (b.onclick = () => { if (readOnly()) return sheetPago(); if (!confirm("¿Borrar este abono?")) return; fire(S.fb.F.deleteDoc(userDoc("abonos", b.dataset.delab)), "Abono borrado"); closeSheet(); }));
+  document.querySelectorAll("[data-delab]").forEach((b) => (b.onclick = () => {
+    if (readOnly()) return sheetPago(); if (!confirm("¿Borrar este abono?")) return;
+    const aid = b.dataset.delab, a = H.abonos.find((x) => x.id === aid);
+    const { F } = S.fb, wb = F.writeBatch(S.fb.db);
+    wb.delete(userDoc("abonos", aid));
+    if (a && S.base && a.at < S.base.asOf) { // abono viejo: ya estaba sumado en la base
+      wb.set(settingsRef(), { base: { c: { [id]: { p: F.increment(-(a.usd || 0)) } } } }, { merge: true });
+      const x = S.base.c[id]; if (x) x.p = C.r4((x.p || 0) - (a.usd || 0));
+    }
+    dropOld("abonos", aid);
+    if (S.custHist[id]) S.custHist[id].abonos = S.custHist[id].abonos.filter((x) => x.id !== aid);
+    fire(wb.commit(), "Abono borrado"); closeSheet();
+  }));
+}
+/** Movimientos de un cliente: lo reciente + lo viejo si ya se cargó. */
+function custHistAll(id) {
+  const old = S.custHist[id] || { sales: (S.old.sales || []).filter((s) => s.customerId === id), abonos: (S.old.abonos || []).filter((a) => a.customerId === id) };
+  return { sales: C.mergeHist(old.sales, S.data.sales.filter((s) => s.customerId === id), S.cutoff), abonos: C.mergeHist(old.abonos, S.data.abonos.filter((a) => a.customerId === id), S.cutoff) };
+}
+async function loadCustHist(id) {
+  const { F } = S.fb, q = (c) => F.getDocs(F.query(userCol(c), F.where("customerId", "==", id))); // un solo campo: no necesita índice
+  const [qs, qa] = await Promise.all([q("sales"), q("abonos")]);
+  const map = (qq) => qq.docs.map((d) => ({ id: d.id, ...d.data() })).filter((x) => !((x.at || 0) >= S.cutoff));
+  S.custHist[id] = { sales: map(qs), abonos: map(qa) };
 }
 function sheetAbono(id) {
-  const D = C.debts(S.data.customers, S.data.sales, S.data.abonos)[id]; if (!D) return;
+  const D = debtsNow()[id]; if (!D) return;
   const cust = S.data.customers.find((c) => c.id === id) || { id, name: D.name };
   openSheet(`💵 Abono de ${esc(cust.name)}`, `<p class="note">Debe <b>${usd(D.balance)}</b>${S.tasa > 0 ? ` (${bs(D.balance * S.tasa)})` : ""}.</p>
     <label class="f" for="ab-m">Cómo pagó</label><select id="ab-m" class="in">${methodOpts()}</select>
@@ -1021,10 +1114,12 @@ function sheetCierre() {
   const draw = () => {
     day = val("k-day") || today;
     const fondo = { usd: parseNum(val("k-fu")) || 0, bs: parseNum(val("k-fb"), { thousandsDot: true }) || 0 };
-    K = C.cierre({ sales: S.data.sales, abonos: S.data.abonos, gastos: S.data.gastos }, day, { fondo });
+    const KC = ["sales", "abonos", "gastos", "cierres"];
+    if (C.keyMs(day) < S.cutoff && !covered(C.keyMs(day), KC)) loadOld(C.keyMs(day), KC).then(() => { if (document.getElementById("k-day")) draw(); }).catch(() => {});
+    K = C.cierre({ sales: hist("sales"), abonos: hist("abonos"), gastos: hist("gastos") }, day, { fondo });
     const cu = val("k-cu").trim(), cb = val("k-cb").trim();
     contado = cu || cb ? { usd: parseNum(cu) || 0, bs: parseNum(cb, { thousandsDot: true }) || 0 } : null;
-    const prev = S.data.cierres.find((c) => c.day === day);
+    const prev = hist("cierres").find((c) => c.day === day);
     document.getElementById("k-card").innerHTML = `<div class="card hero" style="margin-top:10px"><div class="label">${esc(dayF(day))} · ${K.nSales} venta${K.nSales === 1 ? "" : "s"}</div>
       <div class="big">${usd(K.gananciaNeta)}</div><div class="sub">ganancia neta${S.tasa > 0 ? " · " + bs(K.gananciaNeta * S.tasa) : ""}</div></div>
       <div class="kv"><span>Vendido</span><b>${usd(K.ventaUsd)}${K.ventaBs ? " · " + bs(K.ventaBs) : ""}</b></div>
@@ -1139,11 +1234,16 @@ function sheetScanCaja() {
 }
 
 // ----- respaldo -----
-function backupObj() {
-  return { app: "mi-bodega", version: 1, exportedAt: new Date().toISOString(), email: S.user?.email || "", settings: { tasa: S.tasa, rateSource: S.rateSource, negocio: S.negocio, fondo: S.fondo }, ...Object.fromEntries(COLS.map((c) => [c, S.data[c]])) };
+function allData() { return Object.fromEntries(COLS.map((c) => [c, GROW.includes(c) ? hist(c) : S.data[c]])); }
+async function backupObj() {
+  await loadFull();
+  return { app: "mi-bodega", version: 1, exportedAt: new Date().toISOString(), email: S.user?.email || "", settings: { tasa: S.tasa, rateSource: S.rateSource, negocio: S.negocio, fondo: S.fondo }, ...allData() };
 }
 function download(blob, name) { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
-function exportJson() { download(new Blob([JSON.stringify(backupObj(), null, 2)], { type: "application/json" }), `mi-bodega-respaldo-${C.dayKey(Date.now())}.json`); toast("Respaldo bajado ✅"); }
+async function exportJson() {
+  let o; try { o = await backupObj(); } catch { return; }
+  download(new Blob([JSON.stringify(o, null, 2)], { type: "application/json" }), `mi-bodega-respaldo-${C.dayKey(Date.now())}.json`); toast("Respaldo bajado ✅");
+}
 let xlsxP = null;
 function loadXLSX() { if (window.XLSX) return Promise.resolve(window.XLSX); if (!xlsxP) xlsxP = new Promise((ok, ko) => { const s = document.createElement("script"); s.src = XLSX_URL; s.onload = () => ok(window.XLSX); s.onerror = () => { xlsxP = null; ko(new Error("sin conexión")); }; document.head.appendChild(s); }); return xlsxP; }
 export function excelSheets(data, tasa = 0) {
@@ -1160,8 +1260,9 @@ export function excelSheets(data, tasa = 0) {
 }
 async function exportXlsx() {
   try {
+    try { await loadFull(); } catch { return; }
     const X = await loadXLSX(), wb = X.utils.book_new();
-    for (const [n, rows] of Object.entries(excelSheets(S.data, S.tasa))) X.utils.book_append_sheet(wb, X.utils.json_to_sheet(rows.length ? rows : [{ "(vacío)": "" }]), n);
+    for (const [n, rows] of Object.entries(excelSheets(allData(), S.tasa))) X.utils.book_append_sheet(wb, X.utils.json_to_sheet(rows.length ? rows : [{ "(vacío)": "" }]), n);
     X.writeFile(wb, `mi-bodega-${C.dayKey(Date.now())}.xlsx`); toast("Excel bajado ✅");
   } catch { toast("Para el Excel necesitas internet la primera vez. Prueba el JSON."); }
 }
@@ -1180,11 +1281,16 @@ function importJson() {
     const f = inp.files?.[0]; if (!f) return;
     let j; try { j = JSON.parse(await f.text()); } catch { toast("Ese archivo no es un respaldo válido"); return; }
     if (j.app !== "mi-bodega") { toast("Ese respaldo no es de Mi Bodega"); return; }
-    const todo = importPlan(j, S.data);
+    try { await loadFull(); } catch { return; }
+    const todo = importPlan(j, allData());
     if (!todo.length) { toast("No hay nada nuevo que cargar"); return; }
     if (!confirm(`Se van a agregar ${todo.length} registros (lo que ya tienes no se toca). ¿Seguir?`)) return;
     const { F } = S.fb;
     for (let i = 0; i < todo.length; i += 400) { const b = F.writeBatch(S.fb.db); todo.slice(i, i + 400).forEach((x) => b.set(userDoc(x.col, x.id), x.data)); fire(b.commit()); }
+    // lo viejo que entró se suma al historial cargado y se recalcula la base del fiado
+    for (const x of todo) if (GROW.includes(x.col) && !((x.data.at || 0) >= S.cutoff)) (S.old[x.col] = S.old[x.col] || []).push({ id: x.id, ...x.data });
+    S.base = C.addToBase(null, S.old.sales || [], S.old.abonos || [], S.cutoff);
+    if (!readOnly()) F.setDoc(settingsRef(), { base: S.base }, { mergeFields: ["base"] }).catch(() => {});
     toast(`${todo.length} registros cargados ✅`);
   };
   inp.click();
@@ -1260,4 +1366,4 @@ document.addEventListener("keydown", (ev) => {
 });
 
 if (!globalThis.__MB_NO_BOOT) boot();
-export const __test = { S, render, boot };
+export const __test = { S, render, boot, loadFull, ensureBase, allData };
