@@ -1,0 +1,86 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    function myEmail() {
+      return request.auth.token.get('email', '').lower();
+    }
+
+    // Admin principal (dueño de la app), fijo:
+    function isOwner() {
+      return signedIn() && myEmail() == 'dixonfrdez@gmail.com';
+    }
+
+    // Admins extra (opcional): documento config/admins con { emails: ["otro@gmail.com"] }
+    function isAdmin() {
+      return isOwner() || (signedIn()
+        && exists(/databases/$(database)/documents/config/admins)
+        && myEmail() in get(/databases/$(database)/documents/config/admins).data.emails);
+    }
+
+
+    // ===== Suscripción (prueba / pagado) =====
+    // Igual que planState() en plan.js. Solo un admin escribe trialEnds / paidUntil / free / precio (precio especial por usuario).
+    // Sin trialEnds (usuarios de antes del cobro): prueba hasta el 16 dic 2026 00:00 Caracas
+    // o 7 días desde que se registró, lo que sea más tarde.
+    function planOk(d) {
+      return d.get('free', false) == true
+        || d.get('paidUntil', timestamp.value(0)) > request.time
+        || ('trialEnds' in d && d.trialEnds > request.time)
+        || (!('trialEnds' in d)
+            && (request.time < timestamp.value(1797393600000)
+                || request.time < d.get('createdAt', timestamp.value(0)) + duration.value(7, 'd')));
+    }
+
+    // Datos de cobro de Mi Bodega: todos con sesión los leen, solo admin escribe.
+    match /config/pagoBodega {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // Lista de admins: solo un admin la puede leer; nadie la cambia desde la app.
+    match /config/admins {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ================= Mi Bodega (proyecto propio) =================
+    function isApprovedBodega(uid) {
+      return signedIn() && request.auth.uid == uid
+        && (isOwner() || get(/databases/$(database)/documents/bodegaUsers/$(uid)).data.status == 'aprobado');
+    }
+
+    // Perfil de cada usuario de Mi Bodega
+    match /bodegaUsers/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+
+      allow create: if signedIn() && request.auth.uid == uid
+        && (request.resource.data.status == 'pendiente'
+            || (isOwner() && request.resource.data.status == 'aprobado'))
+        && request.resource.data.email == myEmail()
+        && request.resource.data.keys().hasOnly(['email', 'name', 'status', 'createdAt', 'lastLoginAt']);
+
+      // El usuario actualiza su nombre / último ingreso, nunca su estado ni su plan.
+      allow update: if isAdmin()
+        || (signedIn() && request.auth.uid == uid
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'email', 'createdAt', 'reviewedAt', 'trialEnds', 'paidUntil', 'approvedAt', 'planChangedAt', 'free', 'precio']));
+
+      allow delete: if isAdmin();
+
+      // Productos, ventas, clientes, abonos, compras, proveedores, gastos, cierres y ajustes:
+      // cada quien solo los suyos y solo si está aprobado. Escribir además pide prueba o suscripción vigente.
+      match /{coleccion}/{docId} {
+        allow read: if isApprovedBodega(uid);
+        allow write: if isApprovedBodega(uid)
+          && (isOwner() || planOk(get(/databases/$(database)/documents/bodegaUsers/$(uid)).data));
+      }
+    }
+
+    // Todo lo demás, cerrado
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
