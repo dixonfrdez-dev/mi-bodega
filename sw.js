@@ -1,5 +1,5 @@
 // Service worker: guarda la "cáscara" de la app para que abra rápido y sin internet.
-const CACHE = "mi-bodega-v1";
+const CACHE = "mi-bodega-v2";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./calc.js", "./firebase-config.js", "./plan.js", "./share.js", "./qr.js", "./manifest.json",
   "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png",

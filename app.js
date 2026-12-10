@@ -581,7 +581,8 @@ function viewProductos() {
 
 // ---------- FIADO ----------
 function viewFiado() {
-  const d = Object.values(C.debts(S.data.customers, S.data.sales, S.data.abonos)).sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name));
+  const hid = new Set(S.data.customers.filter((c) => c.hidden).map((c) => c.id));
+  const d = Object.values(C.debts(S.data.customers, S.data.sales, S.data.abonos)).filter((x) => !(hid.has(x.id) && x.balance <= 0.004)).sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name));
   const total = d.reduce((a, x) => a + Math.max(0, x.balance), 0);
   return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) + " a la tasa de hoy" : ""}</div></div>
   <div class="card"><div class="cart-h"><h2>📒 Clientes</h2><button class="btn small" data-act="cliente-nuevo">+ Cliente</button></div>
@@ -801,7 +802,7 @@ function sheetCobrar() {
   cartRefresh();
   const t = C.cartTotals(S.cart, S.tasa);
   if (!S.cart.length) return;
-  const custs = [...S.data.customers].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const custs = S.data.customers.filter((c) => !c.hidden).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   openSheet("💰 Cobrar", `<div class="pay-total"><div class="big">${usd(t.usd)}</div><div class="sub">${S.tasa > 0 ? bs(t.bs) : "Sin tasa: solo puedes cobrar en $"}</div></div>
     <p class="note">Escribe cuánto te da en cada forma de pago (puedes combinar). Toca un nombre para poner el resto ahí.</p>
     <div class="paygrid">${METHOD_KEYS.map((k) => `<div class="payrow"><button class="paylbl" data-fill="${k}">${METHODS[k].icon} ${METHODS[k].label}</button><div class="numwrap"><input id="pay-${k}" class="in" type="text" inputmode="decimal" autocomplete="off" placeholder="${METHODS[k].cur === "VES" ? "Bs" : "$"}" ${METHODS[k].cur === "VES" && !(S.tasa > 0) ? "disabled" : ""}><button type="button" class="comma" data-comma="pay-${k}" aria-label="Poner coma">,</button></div></div>`).join("")}</div>
@@ -910,7 +911,15 @@ function sheetCliente(id) {
     <h3>Historial</h3>${hist.length ? `<div class="list">${hist.map((h) => `<div class="row ${h.t === "fiado" ? "fiado" : "sale"}"><div class="l"><div class="t">${h.t === "fiado" ? "Fiado" : "Abono"}</div><div class="s">${whenFmt(h.at)} · ${esc(h.txt)}${h.t === "abono" ? ` <button class="del" data-delab="${esc(h.id)}">borrar</button>` : ""}</div></div><div class="r"><div class="a ${h.t === "fiado" ? "red" : "green"}">${h.t === "fiado" ? "+" : "−"}${usd(h.usd)}</div></div></div>`).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}`);
   on("cl-ab", () => sheetAbono(id));
   on("cl-ed", () => {
-    openSheet("✏️ Cliente", `<label class="f" for="ce-name">Nombre</label><input id="ce-name" class="in" value="${esc(cust.name)}"><label class="f" for="ce-phone">Teléfono</label><input id="ce-phone" class="in" type="tel" inputmode="tel" value="${esc(cust.phone || "")}"><button class="btn" id="ce-ok">Guardar</button>`);
+    openSheet("✏️ Cliente", `<label class="f" for="ce-name">Nombre</label><input id="ce-name" class="in" value="${esc(cust.name)}"><label class="f" for="ce-phone">Teléfono</label><input id="ce-phone" class="in" type="tel" inputmode="tel" value="${esc(cust.phone || "")}"><button class="btn" id="ce-ok">Guardar</button><div class="gap"></div><button class="btn red-b" id="ce-del">🗑️ Borrar cliente</button>`);
+    on("ce-del", () => {
+      if (readOnly()) return sheetPago();
+      if (D.balance > 0.004) { alert(`${cust.name} todavía debe ${usd(D.balance)}. Para borrarlo, primero regístrale el abono o anula sus ventas fiadas (Reportes → Ventas).`); return; }
+      if (!confirm(`¿Borrar a ${cust.name} de tu lista de fiado? Las ventas y abonos ya hechos se quedan en tus reportes.`)) return;
+      const tieneHist = S.data.sales.some((s) => s.customerId === id && s.fiadoUsd > 0) || S.data.abonos.some((a) => a.customerId === id);
+      fire(tieneHist ? S.fb.F.setDoc(userDoc("customers", id), { name: cust.name, phone: cust.phone || "", hidden: true }, { merge: true }) : S.fb.F.deleteDoc(userDoc("customers", id)), "Cliente borrado");
+      closeSheet();
+    });
     on("ce-ok", () => { if (readOnly()) return sheetPago(); const name = val("ce-name").trim() || cust.name; fire(S.fb.F.setDoc(userDoc("customers", id), { name, phone: val("ce-phone").trim() }, { merge: true }), "Guardado ✅"); closeSheet(); });
   });
   document.querySelectorAll("[data-delab]").forEach((b) => (b.onclick = () => { if (readOnly()) return sheetPago(); if (!confirm("¿Borrar este abono?")) return; fire(S.fb.F.deleteDoc(userDoc("abonos", b.dataset.delab)), "Abono borrado"); closeSheet(); }));
