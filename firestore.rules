@@ -79,6 +79,17 @@ service cloud.firestore {
 
       allow delete: if isAdmin();
 
+      // 📊 Uso de la app (contadores aproximados, 1 documento por día): el usuario aprobado suma
+      // los suyos aunque su plan haya vencido (solo estos campos, números); un admin los lee.
+      match /usage/{day} {
+        allow read: if isAdmin() || isApproved(uid);
+        allow create, update: if isApproved(uid)
+          && request.resource.data.keys().hasOnly(['r', 'w', 'm', 'opens', 'last', 'app', 'date'])
+          && request.resource.data.get('r', 0) is int && request.resource.data.get('w', 0) is int
+          && request.resource.data.get('m', 0) is int && request.resource.data.get('opens', 0) is int
+          && request.resource.data.get('last', 0) is int && request.resource.data.get('date', day) == day;
+      }
+
       // Datos del negocio (productos, compras, ventas, clientes, abonos, ajustes):
       // cada quien solo los suyos y solo si está aprobado. Para ESCRIBIR además
       // necesita prueba o suscripción vigente (si venció, solo puede ver y bajar respaldo).
@@ -112,6 +123,17 @@ service cloud.firestore {
 
       allow delete: if isAdmin();
 
+      // 📊 Uso de la app (contadores aproximados, 1 documento por día): el usuario aprobado suma
+      // los suyos aunque su plan haya vencido (solo estos campos, números); un admin los lee.
+      match /usage/{day} {
+        allow read: if isAdmin() || isApprovedP2P(uid);
+        allow create, update: if isApprovedP2P(uid)
+          && request.resource.data.keys().hasOnly(['r', 'w', 'm', 'opens', 'last', 'app', 'date'])
+          && request.resource.data.get('r', 0) is int && request.resource.data.get('w', 0) is int
+          && request.resource.data.get('m', 0) is int && request.resource.data.get('opens', 0) is int
+          && request.resource.data.get('last', 0) is int && request.resource.data.get('date', day) == day;
+      }
+
       // Operaciones, notas de usuarios y ajustes: cada quien solo los suyos y solo si está aprobado.
       // Escribir además pide prueba o suscripción vigente.
       match /{coleccion}/{docId} {
@@ -143,6 +165,17 @@ service cloud.firestore {
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'email', 'createdAt', 'reviewedAt', 'trialEnds', 'paidUntil', 'approvedAt', 'planChangedAt', 'free', 'precio']));
 
       allow delete: if isAdmin();
+
+      // 📊 Uso de la app (contadores aproximados, 1 documento por día): el usuario aprobado suma
+      // los suyos aunque su plan haya vencido (solo estos campos, números); un admin los lee.
+      match /usage/{day} {
+        allow read: if isAdmin() || isApprovedBodega(uid);
+        allow create, update: if isApprovedBodega(uid)
+          && request.resource.data.keys().hasOnly(['r', 'w', 'm', 'opens', 'last', 'app', 'date'])
+          && request.resource.data.get('r', 0) is int && request.resource.data.get('w', 0) is int
+          && request.resource.data.get('m', 0) is int && request.resource.data.get('opens', 0) is int
+          && request.resource.data.get('last', 0) is int && request.resource.data.get('date', day) == day;
+      }
 
       // Productos, ventas, clientes, abonos, compras, proveedores, gastos, cierres y ajustes:
       // cada quien solo los suyos y solo si está aprobado. Escribir además pide prueba o suscripción vigente.
