@@ -500,3 +500,9 @@ html[data-estilo="mujer"] {
 .tb-r { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
 .act.alt { background: linear-gradient(135deg, #fb923c, #ea580c); color: #fff; }
 @media (max-width: 420px) { .share-lbl { display: none; } }
+/* 📅 cobros / 🛒 pedido */
+.ped-row { display: grid; grid-template-columns: auto 1fr 92px; gap: 8px; align-items: center; padding: 10px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--border); margin-bottom: 8px; min-width: 0; }
+.ped-row .t { font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+.ped-row .s { font-size: .76rem; color: var(--muted); }
+.ped-row input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
+.ped-row .in { padding: 8px; text-align: center; }

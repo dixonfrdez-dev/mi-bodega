@@ -218,6 +218,132 @@ if ("serviceWorker" in navigator && location.protocol !== "file:") {
   window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
 }
 
+// ---------- 📊 uso de la app (cálculo APROXIMADO de lecturas/escrituras de Firestore) ----------
+// El navegador no puede leer el uso real de Firebase: cada app cuenta lo suyo y lo guarda 1 vez cada ~5 min
+// en <raíz>/{uid}/usage/{AAAA-MM-DD} con increment(). Si las reglas aún no lo permiten, se calla y sigue.
+const U_TZ = "America/Caracas";
+export const uDay = (ms) => new Intl.DateTimeFormat("en-CA", { timeZone: U_TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+const uShift = (key, n) => { const d = new Date(key + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+export const USAGE_LIMITS = { r: 50000, w: 20000 };
+/** Envuelve el módulo de Firestore: cuenta documentos que llegan del servidor y operaciones de escritura. */
+export function makeUsage(F, { app, root, uid, db, now = () => Date.now(), every = 300000 }) {
+  const c = { r: 0, w: 0, m: 0, opens: 0 }, seen = new WeakSet();
+  let off = false, busy = false, lastFlush = now(), timer = null;
+  const pathCol = (ref) => { const p = String(ref?.path || "").split("/"); return p[0] === root ? p[2] || "" : ""; };
+  const isMove = (ref) => { const k = pathCol(ref); return !!k && k !== "settings" && k !== "usage"; };
+  const W = { ...F };
+  const countSnap = (s, listener) => {
+    if (!s || (s.metadata && s.metadata.fromCache)) return;
+    if (Array.isArray(s.docs)) {
+      const all = s.docs.length, ch = typeof s.docChanges === "function" ? s.docChanges().length : all;
+      // primera respuesta del servidor de una escucha: el servidor cobra todos los documentos (mínimo 1)
+      if (listener && !seen.has(listener)) { seen.add(listener); c.r += Math.max(1, all); }
+      else c.r += listener ? ch : Math.max(1, all);
+    } else c.r += 1;
+  };
+  W.onSnapshot = (ref, ...a) => {
+    const i = a.findIndex((x) => typeof x === "function");
+    if (i < 0) return F.onSnapshot(ref, ...a);
+    const key = {}, next = a[i];
+    a[i] = (s) => { try { countSnap(s, key); } catch {} return next(s); };
+    return F.onSnapshot(ref, ...a);
+  };
+  for (const k of ["getDocs", "getDocsFromServer", "getDoc", "getDocFromServer"]) if (F[k]) W[k] = (...a) => F[k](...a).then((s) => { try { countSnap(s, null); } catch {} return s; });
+  for (const k of ["setDoc", "updateDoc", "deleteDoc", "addDoc"]) if (F[k]) W[k] = (ref, ...a) => { c.w += 1; if (isMove(ref)) c.m += 1; return F[k](ref, ...a); };
+  if (F.writeBatch) W.writeBatch = (...a) => {
+    const b = F.writeBatch(...a); let n = 0, mv = false;
+    const wrap = (k) => { const f = b[k].bind(b); b[k] = (ref, ...x) => { n += 1; if (isMove(ref)) mv = true; f(ref, ...x); return b; }; };
+    ["set", "update", "delete"].forEach(wrap);
+    const commit = b.commit.bind(b); b.commit = () => { c.w += n; if (mv) c.m += 1; return commit(); };
+    return b;
+  };
+  const pending = () => c.r + c.w + c.opens > 0;
+  function flush() {
+    if (off || busy || !uid() || !pending()) return Promise.resolve(false);
+    const take = { ...c }; c.r = c.w = c.m = c.opens = 0; busy = true; lastFlush = now();
+    const t = now(), ref = F.doc(db(), root, uid(), "usage", uDay(t));
+    // la propia escritura del contador cuenta +1 (y nada más)
+    return F.setDoc(ref, { r: F.increment(take.r), w: F.increment(take.w + 1), m: F.increment(take.m), opens: F.increment(take.opens), last: t, app, date: uDay(t) }, { merge: true })
+      .then(() => true)
+      .catch((e) => { if (e && e.code === "permission-denied") off = true; else { c.r += take.r; c.w += take.w; c.m += take.m; c.opens += take.opens; } return false; })
+      .finally(() => { busy = false; });
+  }
+  function start() {
+    if (timer || typeof setInterval !== "function") return;
+    timer = setInterval(() => { if (now() - lastFlush >= every) flush(); }, 60000); timer?.unref?.();
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flush(); });
+  }
+  function open() { c.opens += 1; lastFlush = now() - every + 30000; start(); } // la apertura se guarda a los ~30 s
+  return { F: W, flush, open, counts: c, reset: () => { off = false; c.r = c.w = c.m = c.opens = 0; } };
+}
+/** Resumen por usuario a partir de sus documentos de uso (los del admin no ven los datos de los demás). */
+export function usageSummary(users, byUid, now = Date.now()) {
+  const today = uDay(now), d7 = uShift(today, -6), d30 = uShift(today, -29);
+  const wd = new Date(today + "T12:00:00Z").getUTCDay(), monday = uShift(today, -((wd + 6) % 7));
+  const rows = users.map((u) => {
+    const docs = (byUid[u.id] || []).filter((d) => d.date >= d30);
+    const act = (from) => docs.filter((d) => d.date >= from && (Number(d.opens) > 0 || Number(d.r) > 0 || Number(d.w) > 0)).length;
+    const sum = (from, f, to = "9999") => docs.filter((d) => d.date >= from && d.date <= to).reduce((a, d) => a + (Number(d[f]) || 0), 0);
+    const last = Math.max(0, ...docs.map((d) => Number(d.last) || 0));
+    return { id: u.id, name: u.name || "", email: u.email || "", last, act7: act(d7), act30: act(d30), opens7: sum(d7, "opens"), moves: sum(monday, "m"),
+      rHoy: sum(today, "r", today), wHoy: sum(today, "w", today), r7: sum(d7, "r"), w7: sum(d7, "w") };
+  }).sort((a, b) => b.last - a.last);
+  return { rows, today, d30 };
+}
+export function usageBar(used, limit) {
+  const pct = limit > 0 ? (used / limit) * 100 : 0;
+  return { used, limit, pct: Math.round(pct * 10) / 10, left: Math.max(0, limit - used), cls: pct >= 80 ? "red" : pct >= 50 ? "warn" : "ok" };
+}
+/** Carga (solo al abrir, no en vivo): por usuario, sus días de los últimos 30 (una consulta simple, sin índice compuesto);
+ *  de la otra app del mismo proyecto, solo el documento de hoy de cada usuario. */
+export async function loadUsage(F, db, { root, users, otherRoot = null, now = Date.now() }) {
+  const today = uDay(now), d30 = uShift(today, -29), byUid = {};
+  await Promise.all(users.map((u) => F.getDocs(F.query(F.collection(db, root, u.id, "usage"), F.where("date", ">=", d30)))
+    .then((qs) => { byUid[u.id] = qs.docs.map((d) => ({ id: d.id, ...d.data() })); }).catch(() => { byUid[u.id] = []; })));
+  let other = null;
+  if (otherRoot) {
+    other = { r: 0, w: 0, users: 0, ok: true };
+    try {
+      const qs = await F.getDocs(F.collection(db, otherRoot));
+      await Promise.all(qs.docs.map((d) => F.getDoc(F.doc(db, otherRoot, d.id, "usage", today)).then((s) => {
+        const x = s.exists() ? s.data() : null; if (x) { other.r += Number(x.r) || 0; other.w += Number(x.w) || 0; other.users += 1; }
+      }).catch(() => {})));
+    } catch { other.ok = false; }
+  }
+  return { byUid, other, at: now };
+}
+export function usageCardHtml(st, { appLabel, otherLabel = null, esc = (s) => String(s), when = (ms) => new Date(ms).toLocaleString("es-VE") }) {
+  const n = (x) => Math.round(Number(x) || 0).toLocaleString("es-VE");
+  const head = `<div class="card" id="uso-card"><h2>📊 Uso de la app</h2>`;
+  const note = `<p class="note">Es un cálculo aproximado. La cifra exacta está en la consola de Firebase → Firestore → Uso. Se reinicia ~4:00 a. m. hora de Venezuela.</p>`;
+  if (!st || st.loading) return `${head}<p class="note">Cuánto usa cada persona la app y cuánto queda del cupo gratis de Firebase de hoy.</p>
+    <button class="btn sec" data-act="uso-load" ${st && st.loading ? "disabled" : ""}>${st && st.loading ? "⏳ Cargando…" : "📊 Ver uso de la app"}</button>${note}</div>`;
+  const S2 = usageSummary(st.users, st.data.byUid, st.data.at);
+  const mineR = S2.rows.reduce((a, r) => a + r.rHoy, 0), mineW = S2.rows.reduce((a, r) => a + r.wHoy, 0);
+  const o = st.data.other, R = usageBar(mineR + (o ? o.r : 0), USAGE_LIMITS.r), Wb = usageBar(mineW + (o ? o.w : 0), USAGE_LIMITS.w);
+  const bar = (t, b) => `<div class="uso-bar"><div class="s"><b>${t}</b>: ${n(b.used)} de ${n(b.limit)} (${String(b.pct).replace(".", ",")} %) · Queda gratis: <b>${n(b.left)}</b></div>
+    <div style="height:10px;border-radius:99px;background:var(--surface-2);border:1px solid var(--border);overflow:hidden"><div style="height:100%;width:${Math.min(100, b.pct)}%;background:${b.cls === "red" ? "#dc2626" : b.cls === "warn" ? "#f59e0b" : "#16a34a"}"></div></div></div>`;
+  return `${head}<h3 style="margin:6px 0">Hoy en este proyecto</h3>
+    ${otherLabel ? `<p class="note">${esc(otherLabel)} comparten esta cuota${o && !o.ok ? " (no se pudo leer la otra app)" : ""}. ${esc(appLabel)}: ${n(mineR)} lecturas / ${n(mineW)} escrituras${o ? ` · la otra: ${n(o.r)} / ${n(o.w)}` : ""}.</p>` : ""}
+    ${bar("Lecturas estimadas", R)}${bar("Escrituras estimadas", Wb)}
+    <div class="list" style="margin-top:10px">${S2.rows.map((r) => `<div class="row uso-user" style="display:block"><div class="t">${esc(r.name || r.email || "(sin nombre)")}</div>
+      <div class="s">Última vez: ${r.last ? esc(when(r.last)) : "sin datos todavía"} · Días activo: ${r.act7}/7 · ${r.act30}/30 · Aperturas (7 días): ${n(r.opens7)}</div>
+      <div class="s">Movimientos anotados esta semana: ${n(r.moves)} · Hoy: ${n(r.rHoy)} lecturas / ${n(r.wHoy)} escrituras · 7 días: ${n(r.r7)} / ${n(r.w7)}</div></div>`).join("") || `<div class="empty">Sin usuarios.</div>`}</div>
+    <div class="gap"></div><button class="btn sec" data-act="uso-load">🔄 Actualizar</button>${note}</div>`;
+}
+let USAGE = null;
+let usoState = null;
+function loadUsoAdmin() {
+  if (!S.fb || usoState?.loading) return;
+  const users = [...S.adminUsers];
+  usoState = { loading: true }; scheduleRender();
+  loadUsage(S.fb.F, S.fb.db, { root: ROOT, users, otherRoot: null })
+    .then((data) => { usoState = { users, data }; })
+    .catch((e) => { console.warn("uso", e); usoState = null; toast("No se pudo leer el uso"); })
+    .finally(scheduleRender);
+}
+const usoCard = () => usageCardHtml(usoState, { appLabel: "Mi Bodega", otherLabel: null, esc, when: whenFmt });
+
 // ---------- arranque ----------
 const configured = firebaseConfig && firebaseConfig.apiKey && !/PEGA_AQUI/.test(firebaseConfig.apiKey) && firebaseConfig.projectId;
 async function boot() {
@@ -231,7 +357,8 @@ async function boot() {
     let db;
     try { db = fsMod.initializeFirestore(app, { localCache: fsMod.persistentLocalCache({ tabManager: fsMod.persistentMultipleTabManager() }) }); }
     catch { db = fsMod.getFirestore(app); }
-    S.fb = { auth, db, A: authMod, F: fsMod };
+    USAGE = makeUsage(fsMod, { app: "bodega", root: ROOT, uid: () => S.user?.uid, db: () => S.fb.db });
+    S.fb = { auth, db, A: authMod, F: USAGE.F };
     authMod.onAuthStateChanged(auth, onUser);
   } catch (e) {
     console.error(e);
@@ -285,6 +412,7 @@ function startDataIfAllowed() {
   stopData();
   if (!canUse()) return;
   const { db, F } = S.fb, uid = S.user.uid;
+  if (USAGE && !S.usoOpened) { S.usoOpened = true; USAGE.open(); }
   S.cutoff = C.windowStart(Date.now()); S.old = {}; S.oldFrom = {}; S.custHist = {}; S.base = null;
   for (const col of COLS) {
     const ref = GROW.includes(col) ? F.query(F.collection(db, ROOT, uid, col), F.where("at", ">=", S.cutoff)) : F.collection(db, ROOT, uid, col);
@@ -495,6 +623,7 @@ function viewAdmin() {
   const pend = u.filter((x) => x.status === "pendiente").length;
   const d = (v) => { const ms = tsToMs(v); return ms ? whenFmt(ms) : "—"; };
   return `<div class="card hero"><div class="label">Panel de administrador</div><div class="big">${u.length} usuario${u.length === 1 ? "" : "s"}</div><div class="sub">${pend} esperando aprobación</div></div>
+  ${usoCard()}
   ${cobroCard()}
   <div class="card"><h2>👑 Quién entra a tu app</h2>
   ${u.length ? `<div class="list">${u.map((x) => {
@@ -576,7 +705,7 @@ function searchResults() {
 function viewCaja() {
   cartRefresh();
   const t = C.cartTotals(S.cart, S.tasa);
-  return `<div class="card hero">
+  return `${cobrosAviso()}<div class="card hero">
     <div class="label">Total a cobrar</div>
     <div class="big">${usd(t.usd)}</div><div class="sub">${S.tasa > 0 ? bs(t.bs) : "Pon la tasa para ver Bs"}</div>
     ${heroRate()}
@@ -621,7 +750,8 @@ function viewProductos() {
     <button class="act sell" data-act="compra"><span class="ic">🚚</span>Reposición</button>
     <button class="act alt" data-act="subir"><span class="ic">📈</span>Subir precios</button>
   </div>
-  ${low.length ? `<div class="card warn"><h3>⚠️ Por agotarse (${low.length})</h3><div class="list">${low.map((p) => `<div class="row tap" data-act="producto" data-id="${esc(p.id)}"><div class="l"><div class="t">${esc(p.name)}</div><div class="s">Mínimo ${qtyFmt(p.minStock)}</div></div><div class="r"><div class="a red">${qtyFmt(p.stock)} ${unitSh(p.unit)}</div></div></div>`).join("")}</div></div>` : ""}
+  <button class="btn sec" data-act="pedido" id="pedido-btn" style="margin-bottom:12px">🛒 Lista de compras al proveedor</button>
+  ${low.length ? `<div class="card warn"><h3>⚠️ Por agotarse (${low.length})</h3><div class="list">${low.map((p) => `<div class="row tap" data-act="producto" data-id="${esc(p.id)}"><div class="l"><div class="t">${esc(p.name)}</div><div class="s">Mínimo ${qtyFmt(p.minStock)}</div></div><div class="r"><div class="a red">${qtyFmt(p.stock)} ${unitSh(p.unit)}</div></div></div>`).join("")}</div><div class="gap"></div><button class="btn" data-act="pedido">🛒 Armar pedido al proveedor</button></div>` : ""}
   <div class="card">
     <input id="p-q" class="in" type="search" placeholder="🔎 Buscar producto" value="${esc(S.prodQ)}" autocomplete="off">
     ${cats.length ? `<div class="chips2"><button class="chip2 ${!S.prodCat ? "on" : ""}" data-act="cat" data-c="">Todas</button>${cats.map((c) => `<button class="chip2 ${S.prodCat === c ? "on" : ""}" data-act="cat" data-c="${esc(c)}">${esc(c)}</button>`).join("")}</div>` : ""}
@@ -639,11 +769,28 @@ function viewFiado() {
   const d = Object.values(debtsNow()).filter((x) => !(hid.has(x.id) && x.balance <= 0.004)).sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name));
   const total = d.reduce((a, x) => a + Math.max(0, x.balance), 0);
   return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) + " a la tasa de hoy" : ""}</div>${baseReady() ? "" : `<div class="sub">⏳ Sumando fiados de meses anteriores… (necesita internet)</div>`}</div>
+  ${cobrosCard()}
   <div class="card"><div class="cart-h"><h2>📒 Clientes</h2><button class="btn small" data-act="cliente-nuevo">+ Cliente</button></div>
   ${d.length ? `<div class="list">${d.map((x) => `<div class="row tap ${x.balance > 0.004 ? "fiado" : "sale"}" data-act="cliente" data-id="${esc(x.id)}">
     <div class="l"><div class="t">${esc(x.name)}</div><div class="s">Fiado ${usd(x.fiado)} · abonó ${usd(x.paid)}</div></div>
-    <div class="r">${x.balance > 0.004 ? `<div class="a red">Debe ${usd(x.balance)}</div><div class="s">${S.tasa > 0 ? bs(x.balance * S.tasa) : ""}</div>` : `<span class="tag g">Al día</span>`}</div></div>`).join("")}</div>`
+    <div class="r">${x.balance > 0.004 ? `<div class="a red">Debe ${usd(x.balance)}</div><div class="s">${S.tasa > 0 ? bs(x.balance * S.tasa) : ""}</div>${promesaTag(x)}` : `<span class="tag g">Al día</span>`}</div></div>`).join("")}</div>`
     : `<div class="empty">Nadie te debe. Cuando cobres con «Fiado» en la caja, aparecerá aquí.</div>`}</div>`;
+}
+
+function cobrosCard() {
+  const L = cobrosList(debtsNow());
+  if (!L.atrasados.length && !L.hoy.length && !L.proximos.length) return "";
+  const row = (d) => `<div class="row ${d.info.cls === "atrasado" ? "fiado" : ""}"><div class="l" data-act="cliente" data-id="${esc(d.id)}" style="cursor:pointer"><div class="t">${esc(d.name)}</div><div class="s ${d.info.cls === "atrasado" ? "red" : ""}">📅 ${esc(d.info.dia)} · ${esc(d.info.label)}</div></div>
+    <div class="r"><div class="a red">${usd(d.balance)}</div>${S.tasa > 0 ? `<div class="s">${bs(d.balance * S.tasa)}</div>` : ""}</div><button class="btn small sec" data-act="cobro-wa" data-id="${esc(d.id)}" aria-label="Cobrar por WhatsApp">💬</button></div>`;
+  const sec = (title, arr, cls = "") => arr.length ? `<h3 class="${cls}" style="margin:10px 0 6px">${title}</h3><div class="list">${arr.map(row).join("")}</div>` : "";
+  return `<div class="card" id="cobros-card"><h2 style="margin:0">📅 Cobros</h2>
+    ${sec(`⏰ Atrasados (${L.atrasados.length})`, L.atrasados, "red")}${sec(`Hoy te toca cobrar (${L.hoy.length})`, L.hoy)}${sec(`Próximos 7 días (${L.proximos.length})`, L.proximos)}
+    ${L.luego.length ? `<p class="note">Más adelante: ${L.luego.length} cliente${L.luego.length === 1 ? "" : "s"}.</p>` : ""}</div>`;
+}
+function cobrosAviso() {
+  const L = cobrosList(debtsNow()), n = L.atrasados.length + L.hoy.length;
+  if (!n) return "";
+  return `<button class="plan-bar" data-act="tab" data-tab="fiado" id="cobros-aviso">📅 ${L.hoy.length ? `Hoy te toca cobrar a <b>${L.hoy.length}</b>` : ""}${L.hoy.length && L.atrasados.length ? " · " : ""}${L.atrasados.length ? `<b>${L.atrasados.length}</b> atrasado${L.atrasados.length === 1 ? "" : "s"}` : ""} · Ver</button>`;
 }
 
 // ---------- REPORTES ----------
@@ -868,7 +1015,8 @@ function sheetCobrar() {
     <div class="paygrid">${METHOD_KEYS.map((k) => `<div class="payrow"><button class="paylbl" data-fill="${k}">${METHODS[k].icon} ${METHODS[k].label}</button><div class="numwrap"><input id="pay-${k}" class="in" type="text" inputmode="decimal" autocomplete="off" placeholder="${METHODS[k].cur === "VES" ? "Bs" : "$"}" ${METHODS[k].cur === "VES" && !(S.tasa > 0) ? "disabled" : ""}><button type="button" class="comma" data-comma="pay-${k}" aria-label="Poner coma">,</button></div></div>`).join("")}</div>
     <label class="chk"><input type="checkbox" id="pay-fiado"> 📒 Lo que falta queda <b>fiado</b></label>
     <div id="pay-fbox" style="display:none"><label class="f" for="pay-cli">¿A quién?</label><select id="pay-cli" class="in"><option value="">— Elige el cliente —</option>${custs.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}<option value="__new">+ Cliente nuevo…</option></select>
-      <div id="pay-newbox" style="display:none"><input id="pay-newname" class="in" placeholder="Nombre del cliente"><input id="pay-newphone" class="in" type="tel" inputmode="tel" placeholder="Teléfono (opcional, para cobrarle por WhatsApp)"></div></div>
+      <div id="pay-newbox" style="display:none"><input id="pay-newname" class="in" placeholder="Nombre del cliente"><input id="pay-newphone" class="in" type="tel" inputmode="tel" placeholder="Teléfono (opcional, para cobrarle por WhatsApp)"></div>
+      ${promesaPicker("pay-prom", "📅 ¿Cuándo te paga? (opcional)")}</div>
     <div class="settle" id="pay-st"></div>
     <div id="pay-vbox" style="display:none"><label class="f">Vuelto en</label><div class="seg" id="pay-vc"><button data-c="efectivo_usd" class="on">💵 $</button><button data-c="efectivo_bs">💴 Bs</button><button data-c="pago_movil">📱 Pago Móvil</button></div></div>
     <div class="err" id="pay-err"></div><button class="btn big-btn" id="pay-ok">✅ Listo, vender</button>`);
@@ -889,6 +1037,7 @@ function sheetCobrar() {
     return st;
   };
   onInput(ov, sync); ov.addEventListener("change", sync);
+  wirePromesa("pay-prom");
   ov.querySelectorAll("[data-fill]").forEach((b) => (b.onclick = () => {
     const k = b.dataset.fill, inp = document.getElementById("pay-" + k); if (inp.disabled) { toast("Pon la tasa para cobrar en Bs"); return; }
     inp.value = "";
@@ -908,9 +1057,12 @@ function sheetCobrar() {
       if (cid === "__new") {
         const nm = val("pay-newname").trim(); if (!nm) { err.textContent = "Escribe el nombre del cliente."; return; }
         const ref = F.doc(userCol("customers")); customer = { id: ref.id, name: nm };
-        b.set(ref, { name: nm, phone: val("pay-newphone").trim(), createdAt: Date.now() });
+        const pm0 = promesaVal("pay-prom");
+        b.set(ref, { name: nm, phone: val("pay-newphone").trim(), createdAt: Date.now(), ...(pm0 ? { promesa: pm0 } : {}) });
       } else if (cid) customer = S.data.customers.find((c) => c.id === cid) || null;
       if (!customer) { err.textContent = "Elige a quién le fías."; return; }
+      const pm = promesaVal("pay-prom");
+      if (pm && cid !== "__new") b.set(userDoc("customers", customer.id), { promesa: pm }, { merge: true });
     }
     let sale;
     try { sale = C.buildSale({ lines: S.cart, payments: pays(), tasa: S.tasa, fiado: isFiado(), customer, vueltoMethod: vm }); }
@@ -974,11 +1126,16 @@ function sheetCliente(id) {
   const msg = C.cobroMessage({ negocio: negocio(), name: cust.name, balanceUsd: D.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short });
   const wa = P.waLink(cust.phone, msg) || "https://wa.me/?text=" + encodeURIComponent(msg);
   openSheet(`📒 ${esc(cust.name)}`, `<div class="pay-total"><div class="label">${D.balance > 0.004 ? "Debe" : "Al día"}</div><div class="big ${D.balance > 0.004 ? "red" : "green"}">${usd(Math.max(0, D.balance))}</div><div class="sub">${S.tasa > 0 && D.balance > 0.004 ? bs(D.balance * S.tasa) + " a la tasa de hoy" : ""}</div></div>
+    ${D.balance > 0.004 ? (() => { const i = promesaInfo(cust.promesa); return `<p class="note" id="cl-promline">${i ? `📅 Prometió pagar: <b class="${i.cls === "atrasado" ? "red" : ""}">${esc(i.dia)}</b> (${esc(i.label)})${cust.promesaNota ? " · " + esc(cust.promesaNota) : ""} <button class="link" id="cl-prom">Cambiar</button><button class="link" id="cl-promx">Quitar</button>` : `Sin fecha de pago <button class="link" id="cl-prom">📅 Poner fecha</button>`}</p>`; })() : ""}
     ${D.balance > 0.004 ? `<div class="two"><button class="btn" id="cl-ab">💵 Abonar</button><a class="btn sec" href="${esc(wa)}" target="_blank" rel="noopener">💬 Cobrar por WhatsApp</a></div>` : ""}
+    <div class="gap"></div><button class="btn sec" id="cl-estado">🧾 Estado de cuenta</button>
     <p class="note">${cust.phone ? "Tel: " + esc(cust.phone) : "Sin teléfono: el cobro se abre en WhatsApp para que elijas el contacto."} <button class="link" id="cl-ed">Editar</button></p>
     <h3>Historial</h3>${hist.length ? `<div class="list">${hist.map((h) => `<div class="row ${h.t === "fiado" ? "fiado" : "sale"}"><div class="l"><div class="t">${h.t === "fiado" ? "Fiado" : "Abono"}</div><div class="s">${whenFmt(h.at)} · ${esc(h.txt)}${h.t === "abono" ? ` <button class="del" data-delab="${esc(h.id)}">borrar</button>` : ""}</div></div><div class="r"><div class="a ${h.t === "fiado" ? "red" : "green"}">${h.t === "fiado" ? "+" : "−"}${usd(h.usd)}</div></div></div>`).join("")}</div>` : `<div class="empty">Sin movimientos.</div>`}
     ${hasOld && !S.custHist[id] ? `<button class="btn sec" id="cl-old">📜 Ver movimientos de meses anteriores</button>` : ""}`);
   on("cl-ab", () => sheetAbono(id));
+  on("cl-prom", () => { if (readOnly()) return sheetPago(); sheetPromesa(id); });
+  on("cl-promx", () => { if (readOnly()) return sheetPago(); fire(S.fb.F.setDoc(userDoc("customers", id), { promesa: S.fb.F.deleteField(), promesaNota: S.fb.F.deleteField() }, { merge: true }), "Fecha quitada"); closeSheet(); });
+  on("cl-estado", () => estadoBodega(id));
   on("cl-old", async () => { const b = document.getElementById("cl-old"); if (b) { b.disabled = true; b.textContent = "⏳ Cargando…"; } try { await loadCustHist(id); sheetCliente(id); } catch { toast("No se pudo cargar (¿sin internet?)"); if (b) { b.disabled = false; b.textContent = "📜 Ver movimientos de meses anteriores"; } } });
   on("cl-ed", () => {
     openSheet("✏️ Cliente", `<label class="f" for="ce-name">Nombre</label><input id="ce-name" class="in" value="${esc(cust.name)}"><label class="f" for="ce-phone">Teléfono</label><input id="ce-phone" class="in" type="tel" inputmode="tel" value="${esc(cust.phone || "")}"><button class="btn" id="ce-ok">Guardar</button><div class="gap"></div><button class="btn red-b" id="ce-del">🗑️ Borrar cliente</button>`);
@@ -1006,6 +1163,37 @@ function sheetCliente(id) {
     fire(wb.commit(), "Abono borrado"); closeSheet();
   }));
 }
+function sheetPromesa(id) {
+  const c = S.data.customers.find((x) => x.id === id); if (!c) return;
+  openSheet(`📅 ¿Cuándo te paga ${esc(c.name)}?`, `${promesaPicker("p-prom", "Fecha en que prometió pagar", c.promesa || null)}
+    <label class="f" for="p-nota">Nota (opcional)</label><input id="p-nota" class="in" maxlength="60" placeholder="Ej: cuando cobre la quincena" value="${esc(c.promesaNota || "")}">
+    <button class="btn" id="p-ok">Guardar</button>`);
+  wirePromesa("p-prom");
+  on("p-ok", () => {
+    if (readOnly()) return sheetPago();
+    const pm = promesaVal("p-prom"), nota = val("p-nota").trim().slice(0, 60), F = S.fb.F;
+    fire(F.setDoc(userDoc("customers", id), pm ? { promesa: pm, promesaNota: nota ? nota : F.deleteField() } : { promesa: F.deleteField(), promesaNota: F.deleteField() }, { merge: true }), pm ? `📅 Te paga el ${diaCorto(pm)}` : "Fecha quitada");
+    closeSheet();
+  });
+}
+function cobroWa(id) {
+  const D = debtsNow()[id]; if (!D) return;
+  const cust = S.data.customers.find((c) => c.id === id) || { id, name: D.name };
+  const msg = C.cobroMessage({ negocio: negocio(), name: cust.name, balanceUsd: D.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short });
+  window.open(P.waLink(cust.phone, msg) || "https://wa.me/?text=" + encodeURIComponent(msg), "_blank", "noopener");
+}
+export function bodegaMovs(H) {
+  return [
+    ...H.sales.filter((s) => s.fiadoUsd > 0).map((s) => ({ at: s.at, t: "fiado", usd: s.fiadoUsd, txt: (s.items || []).map((i) => `${qtyFmt(i.qty)}${i.unit === "kg" ? " kg" : ""} ${i.name}`).join(", ") || "Fiado" })),
+    ...H.abonos.map((a) => ({ at: a.at, t: "abono", usd: a.usd, txt: `Abono · ${METHODS[a.method]?.label || a.method}` })),
+  ];
+}
+function estadoBodega(id) {
+  const D0 = debtsNow()[id]; if (!D0) return;
+  const cust = S.data.customers.find((c) => c.id === id) || { id, name: D0.name };
+  sheetEstadoCuenta({ id, app: APP_NAME, accent: "#15803d", negocio: negocio(), cliente: cust.name, phone: cust.phone, promesa: cust.promesa || null,
+    load: () => (S.custHist[id] ? null : loadCustHist(id)), movs: () => bodegaMovs(custHistAll(id)), debe: () => debtsNow()[id]?.balance ?? D0.balance });
+}
 /** Movimientos de un cliente: lo reciente + lo viejo si ya se cargó. */
 function custHistAll(id) {
   const old = S.custHist[id] || { sales: (S.old.sales || []).filter((s) => s.customerId === id), abonos: (S.old.abonos || []).filter((a) => a.customerId === id) };
@@ -1023,14 +1211,22 @@ function sheetAbono(id) {
   openSheet(`💵 Abono de ${esc(cust.name)}`, `<p class="note">Debe <b>${usd(D.balance)}</b>${S.tasa > 0 ? ` (${bs(D.balance * S.tasa)})` : ""}.</p>
     <label class="f" for="ab-m">Cómo pagó</label><select id="ab-m" class="in">${methodOpts()}</select>
     ${numField("ab-amt", "Monto", "", "")}<button class="link" id="ab-all">Pagó todo</button>
-    <div class="preview" id="ab-prev"></div><div class="err" id="ab-err"></div><button class="btn" id="ab-ok">Guardar abono</button>`);
+    <div class="preview" id="ab-prev"></div>
+    <div id="ab-promwrap" style="display:none">${promesaPicker("ab-prom", "📅 ¿Y el resto cuándo? (opcional)", cust.promesa || null)}</div>
+    <div class="err" id="ab-err"></div><button class="btn" id="ab-ok">Guardar abono</button>`);
   const amt = () => parseNum(val("ab-amt"), { thousandsDot: curOf(val("ab-m")) === "VES" });
-  const sync = () => { const u = C.payUsd({ method: val("ab-m"), amount: amt() }, S.tasa); document.getElementById("ab-prev").innerHTML = u > 0 ? `= ${usd(u)} · le queda ${usd(Math.max(0, D.balance - u))}` : ""; };
+  const sync = () => { const u = C.payUsd({ method: val("ab-m"), amount: amt() }, S.tasa); document.getElementById("ab-prev").innerHTML = u > 0 ? `= ${usd(u)} · le queda ${usd(Math.max(0, D.balance - u))}` : ""; document.getElementById("ab-promwrap").style.display = u > 0 && D.balance - u > 0.004 ? "" : "none"; };
+  wirePromesa("ab-prom");
   const ov = document.getElementById("ov"); onInput(ov, sync); ov.addEventListener("change", sync);
   on("ab-all", () => { const m = val("ab-m"); document.getElementById("ab-amt").value = numStr(curOf(m) === "VES" ? C.r2(D.balance * S.tasa) : D.balance); sync(); });
   on("ab-ok", () => {
     let a; try { a = C.buildAbono({ customer: cust, method: val("ab-m"), amount: amt(), tasa: S.tasa }); } catch (e) { document.getElementById("ab-err").textContent = e.message; return; }
-    fire(S.fb.F.setDoc(S.fb.F.doc(userCol("abonos")), a), `Abono ${usd(a.usd)} guardado ✅`); closeSheet();
+    const { F } = S.fb, wb = F.writeBatch(S.fb.db);
+    wb.set(F.doc(userCol("abonos")), a);
+    // fecha prometida: pagó todo → se quita; abono parcial → la nueva fecha (o se quita si la dejó vacía)
+    const full = D.balance - a.usd <= 0.004, pm = full ? null : promesaVal("ab-prom");
+    if (S.data.customers.some((c) => c.id === id) && (pm || cust.promesa)) wb.set(userDoc("customers", id), pm ? { promesa: pm } : { promesa: F.deleteField(), promesaNota: F.deleteField() }, { merge: true });
+    fire(wb.commit(), `Abono ${usd(a.usd)} guardado ✅`); closeSheet();
   });
 }
 
@@ -1199,6 +1395,59 @@ function cierreCanvas(K, day, contado) {
   return cv;
 }
 
+// ----- 🛒 lista de compras al proveedor (no crea compras: solo arma el pedido) -----
+/** Último proveedor de cada producto según las compras guardadas. */
+export function proveedorDe(purchases = []) {
+  const m = {};
+  for (const c of [...purchases].sort((a, b) => (a.at || 0) - (b.at || 0))) if (c.supplierId || c.supplierName) for (const i of c.items || []) m[i.productId] = { id: c.supplierId || c.supplierName, name: c.supplierName || "Proveedor" };
+  return m;
+}
+function sheetPedido() {
+  const st = { cob: 7, pronto: false, filtro: "", costos: false, edits: {}, off: {}, loading: true, failed: false };
+  openSheet("🛒 Lista de compras al proveedor", `<p class="note">Te sugiero cuánto pedir según lo que vendes (últimos 14 días) y tu stock mínimo. Revisa las cantidades y mándaselo al proveedor. <b>No se anota ninguna compra</b>: cuando llegue la mercancía, regístrala con «🚚 Reposición».</p>
+    <label class="f">Que te alcance para</label><div class="chips2" id="pd-cob">${[7, 15, 30].map((d) => `<button type="button" class="chip2 ${d === 7 ? "on" : ""}" data-cob="${d}">${d} días</button>`).join("")}</div>
+    <label class="chk"><input type="checkbox" id="pd-pronto"> Incluir los que se acaban en 7 días o menos</label>
+    <div id="pd-filtros"></div>
+    <div id="pd-list"><div class="empty">⏳ Revisando tus ventas de los últimos 14 días…</div></div>
+    <div id="pd-tot"></div>
+    <label class="chk"><input type="checkbox" id="pd-costos"> Incluir costos en el mensaje</label>
+    <div class="err" id="pd-err"></div>
+    <button class="btn" id="pd-wa">💬 Mandar al proveedor por WhatsApp</button><div class="gap"></div><button class="btn sec" id="pd-copy">📋 Copiar</button>`);
+  const now = Date.now(), from14 = C.keyMs(C.dayKey(now)) - 13 * 864e5;
+  const calc = () => {
+    const sales = hist("sales"), sup = proveedorDe(hist("purchases"));
+    const r = C.sugerirCompra(S.data.products, sales, { cobertura: st.cob, incluirPronto: st.pronto, now });
+    r.items.forEach((i) => { i.sup = sup[i.id] || null; if (st.edits[i.id] != null) i.qty = st.edits[i.id]; i.on = !st.off[i.id] && i.qty > 0; });
+    return r;
+  };
+  const draw = () => {
+    if (!document.getElementById("pd-list")) return;
+    const r = calc(), sups = [...new Map(r.items.filter((i) => i.sup).map((i) => [i.sup.id, i.sup.name])).entries()];
+    const bySup = sups.length > 0, groups = bySup ? sups : C.categories(r.items).map((c) => [c, c]);
+    document.getElementById("pd-filtros").innerHTML = groups.length ? `<label class="f">${bySup ? "Proveedor" : "Categoría"}</label><div class="chips2" id="pd-f"><button type="button" class="chip2 ${!st.filtro ? "on" : ""}" data-f="">Todos</button>${groups.map(([k, l]) => `<button type="button" class="chip2 ${st.filtro === k ? "on" : ""}" data-f="${esc(k)}">${esc(l)}</button>`).join("")}</div>` : "";
+    const vis = r.items.filter((i) => !st.filtro || (bySup ? i.sup?.id === st.filtro : i.category === st.filtro));
+    st.vis = vis;
+    document.getElementById("pd-list").innerHTML = (st.loading ? `<p class="note">⏳ Cargando ventas anteriores…</p>` : st.failed ? `<p class="note">Sin internet: el promedio usa solo las ventas que hay en el teléfono.</p>` : `<p class="note">Promedio con ${r.span || 0} día${r.span === 1 ? "" : "s"} de ventas.</p>`) +
+      (vis.length ? vis.map((i) => `<div class="ped-row"><input type="checkbox" data-pon="${esc(i.id)}" ${i.on ? "checked" : ""} aria-label="Incluir ${esc(i.name)}">
+        <div style="min-width:0"><div class="t">${esc(i.name)}</div><div class="s">Hay ${qtyFmt(i.stock)}${unitSh(i.unit) ? " " + unitSh(i.unit) : ""} · mín. ${qtyFmt(i.min)} · vende ${qtyFmt(C.r2(i.avg))}/día${i.quedan != null ? ` · ~${qtyFmt(Math.floor(i.quedan))} días` : ""}${i.sup ? " · " + esc(i.sup.name) : ""}</div><div class="s" data-pcost="${esc(i.id)}">${i.cost > 0 ? `≈ ${usd(i.qty * i.cost)}` : "Sin costo"}</div></div>
+        <input class="in" data-pq="${esc(i.id)}" type="text" inputmode="decimal" value="${numStr(i.qty)}" aria-label="Cantidad de ${esc(i.name)}"></div>`).join("")
+        : `<div class="empty">${S.data.products.some((p) => Number(p.minStock) > 0) ? "Nada por pedir: ningún producto está en su mínimo. Prueba «Incluir los que se acaban en 7 días»." : "Ponle «stock mínimo» a tus productos (Productos → tocar el producto) para que sepa cuándo pedir."}</div>`);
+    document.querySelectorAll("#pd-f [data-f]").forEach((b) => (b.onclick = () => { st.filtro = b.dataset.f; draw(); }));
+    document.querySelectorAll("[data-pon]").forEach((c) => (c.onchange = () => { st.off[c.dataset.pon] = !c.checked; tot(); }));
+    document.querySelectorAll("#pd-list input[data-pq]").forEach((inp) => inp.addEventListener("input", () => { const v = parseNum(inp.value); st.edits[inp.dataset.pq] = v >= 0 ? v : 0; const i = st.vis.find((x) => x.id === inp.dataset.pq); if (i) { i.qty = st.edits[i.id]; const e = [...document.querySelectorAll("[data-pcost]")].find((x) => x.dataset.pcost === i.id); if (e) e.textContent = i.cost > 0 ? `≈ ${usd(i.qty * i.cost)}` : "Sin costo"; } tot(); }));
+    tot();
+  };
+  const chosen = () => (st.vis || []).filter((i) => !st.off[i.id] && Number(i.qty) > 0);
+  const tot = () => { const sel = chosen(), t = sel.reduce((a, i) => a + i.qty * i.cost, 0); const el = document.getElementById("pd-tot"); if (el) el.innerHTML = `<div class="kv"><span>${sel.length} producto${sel.length === 1 ? "" : "s"} · costo estimado</span><b>${money(t)}</b></div>`; };
+  const msg = () => C.pedidoMensaje({ negocio: negocio(), items: chosen(), costos: document.getElementById("pd-costos").checked, tasa: S.tasa });
+  document.querySelectorAll("#pd-cob [data-cob]").forEach((b) => (b.onclick = () => { st.cob = Number(b.dataset.cob); st.edits = {}; document.querySelectorAll("#pd-cob [data-cob]").forEach((x) => x.classList.toggle("on", x === b)); draw(); }));
+  document.getElementById("pd-pronto").onchange = (e) => { st.pronto = e.target.checked; draw(); };
+  on("pd-wa", () => { if (!chosen().length) { document.getElementById("pd-err").textContent = "Marca al menos un producto con cantidad."; return; } window.open("https://wa.me/?text=" + encodeURIComponent(msg()), "_blank", "noopener"); });
+  on("pd-copy", async () => { if (!chosen().length) { document.getElementById("pd-err").textContent = "Marca al menos un producto con cantidad."; return; } try { await navigator.clipboard.writeText(msg()); toast("Pedido copiado 📋"); } catch { toast("No se pudo copiar"); } });
+  draw();
+  Promise.all([loadOld(from14, ["sales"]), loadOld(now - 90 * 864e5, ["purchases"])]).catch(() => { st.failed = true; }).finally(() => { st.loading = false; draw(); });
+}
+
 // ----- escáner de código de barras -----
 let scanStream = null, scanTimer = null;
 function stopScan() { clearInterval(scanTimer); scanTimer = null; if (scanStream) { scanStream.getTracks().forEach((t) => t.stop()); scanStream = null; } }
@@ -1296,6 +1545,119 @@ function importJson() {
   inp.click();
 }
 
+const { dayKey, keyMs, promesaQuick, promesaInfo, diaCorto, diaLargo, estadoCuenta, cobrosList } = C;
+// ---------- 📅 «¿Cuándo te paga?» (selector de fecha) ----------
+const PQ = [["hoy", "Hoy"], ["manana", "Mañana"], ["viernes", "Viernes"], ["15", "El 15"], ["fin", "Fin de mes"]];
+function promesaPicker(pre, label, cur = null) {
+  return `<div class="promesa-box" id="${pre}-box"><label class="f" for="${pre}-date">${label}</label>
+    <div class="chips2">${PQ.map(([k, l]) => `<button type="button" class="chip2" data-pq="${k}">${l}</button>`).join("")}<button type="button" class="chip2" data-pq="">Sin fecha</button></div>
+    <input id="${pre}-date" class="in" type="date" value="${cur ? dayKey(cur) : ""}"><div class="note" id="${pre}-lbl"></div></div>`;
+}
+const promesaVal = (pre) => { const v = document.getElementById(pre + "-date")?.value || ""; return /^\d{4}-\d{2}-\d{2}$/.test(v) ? keyMs(v) : null; };
+function wirePromesa(pre) {
+  const box = document.getElementById(pre + "-box"), inp = document.getElementById(pre + "-date"), lbl = document.getElementById(pre + "-lbl");
+  if (!box || !inp) return;
+  const upd = () => { const v = promesaVal(pre); lbl.textContent = v ? `📅 Te paga el ${diaCorto(v)}` : "Sin fecha (puedes ponerla después)"; box.querySelectorAll("[data-pq]").forEach((b) => b.classList.toggle("on", v ? (b.dataset.pq && keyMs(dayKey(promesaQuick(b.dataset.pq))) === v) : b.dataset.pq === "")); };
+  box.querySelectorAll("[data-pq]").forEach((b) => (b.onclick = (e) => { e.preventDefault(); inp.value = b.dataset.pq ? dayKey(promesaQuick(b.dataset.pq)) : ""; upd(); }));
+  inp.addEventListener("change", upd); inp.addEventListener("input", upd); upd();
+}
+function promesaTag(d) {
+  if (!(d.balance > 0.004)) return "";
+  const i = promesaInfo(d.promesa); if (!i) return "";
+  return i.cls === "atrasado" ? `<span class="tag r">Atrasado</span>` : i.cls === "hoy" ? `<span class="tag v">Hoy</span>` : `<span class="tag p">📅 ${esc(i.dia)}</span>`;
+}
+
+// ---------- 🧾 imagen del estado de cuenta (canvas, fondo claro, sin librerías) ----------
+const dlBlob = (blob, name) => { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); };
+const nowFmt = () => new Intl.DateTimeFormat("es-VE", { timeZone: TZ, day: "2-digit", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date());
+const m2 = (n) => "$" + fmt(Math.abs(n));
+function estadoCanvas({ app, negocio = "", cliente, est, tasa = 0, promesa = null, all = false, accent = "#0f766e" }) {
+  const W = 1080, pad = 60, rowH = 58;
+  const f = (w, s) => `${w} ${s}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+  const nRows = Math.max(1, est.rows.length);
+  const H = pad + 250 + 60 + nRows * rowH + 40 + 330 + (promesa ? 50 : 0) + 90;
+  const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  let g = null; try { g = cv.getContext("2d"); } catch {} if (!g) { cv.noDraw = true; return cv; }
+  g.fillStyle = "#f1f5f9"; g.fillRect(0, 0, W, H);
+  g.fillStyle = "#ffffff"; g.fillRect(24, 24, W - 48, H - 48);
+  g.fillStyle = accent; g.fillRect(24, 24, W - 48, 14);
+  g.textBaseline = "top";
+  const fit = (t, maxW) => { let s = String(t); if (g.measureText(s).width <= maxW) return s; while (s.length > 2 && g.measureText(s + "…").width > maxW) s = s.slice(0, -1); return s + "…"; };
+  const txt = (t, x, y, font, color, align = "left", maxW = W - 2 * pad) => { g.font = font; g.fillStyle = color; g.textAlign = align; g.fillText(fit(t, maxW), x, y); g.textAlign = "left"; };
+  let y = pad + 10;
+  txt(negocio && negocio !== app ? `${negocio} · ${app}` : app, pad, y, f(700, 30), accent); y += 50;
+  txt("Estado de cuenta", pad, y, f(800, 52), "#0f172a"); y += 70;
+  txt(cliente, pad, y, f(700, 40), "#334155"); y += 56;
+  txt(all ? "Todo el historial" : est.desde ? `Desde ${diaLargo(est.desde)}${est.ciclo ? " (desde que quedó en cero)" : ""}` : "Sin movimientos", pad, y, f(500, 28), "#64748b"); y += 64;
+  // encabezado de tabla
+  const cF = pad, cC = pad + 160, cM = W - pad - 250, cS = W - pad;
+  g.fillStyle = "#f8fafc"; g.fillRect(pad - 10, y - 10, W - 2 * pad + 20, 50);
+  txt("Fecha", cF, y, f(700, 26), "#475569"); txt("Concepto", cC, y, f(700, 26), "#475569"); txt("Monto", cM, y, f(700, 26), "#475569", "right"); txt("Saldo", cS, y, f(700, 26), "#475569", "right");
+  y += 60;
+  if (!est.rows.length) { txt("No hay movimientos en este período.", cF, y + 10, f(500, 28), "#64748b"); y += rowH; }
+  est.rows.forEach((r, i) => {
+    if (i % 2) { g.fillStyle = "#f8fafc"; g.fillRect(pad - 10, y - 12, W - 2 * pad + 20, rowH); }
+    txt(r.at ? diaLargo(r.at).replace(/ \d{4}$/, "") : "—", cF, y, f(500, 26), "#475569", "left", 150);
+    txt(r.t === "abono" ? r.txt : r.t === "fiado" ? r.txt : r.txt, cC, y, f(500, 26), "#0f172a", "left", cM - cC - 150);
+    const sign = r.t === "abono" ? "−" : "+";
+    txt(sign + m2(r.usd), cM, y, f(700, 26), r.t === "abono" ? "#15803d" : "#b91c1c", "right");
+    txt(m2(r.saldo), cS, y, f(600, 26), "#0f172a", "right");
+    y += rowH;
+  });
+  y += 20; g.strokeStyle = "#cbd5e1"; g.lineWidth = 2; g.beginPath(); g.moveTo(pad, y); g.lineTo(W - pad, y); g.stroke(); y += 26;
+  if (est.anterior) { txt("Saldo anterior", pad, y, f(500, 30), "#475569"); txt(m2(est.anterior), W - pad, y, f(700, 30), "#0f172a", "right"); y += 46; }
+  txt("Total fiado", pad, y, f(500, 30), "#475569"); txt(m2(est.totalFiado), W - pad, y, f(700, 30), "#b91c1c", "right"); y += 46;
+  txt("Total abonado", pad, y, f(500, 30), "#475569"); txt(m2(est.totalAbonado), W - pad, y, f(700, 30), "#15803d", "right"); y += 60;
+  txt(est.alDia ? "ESTÁ AL DÍA ✅" : "DEBE AHORA", pad, y + 14, f(800, 38), est.alDia ? "#15803d" : "#0f172a");
+  if (!est.alDia) txt(m2(est.debe), W - pad, y, f(800, 72), "#b91c1c", "right");
+  y += 86;
+  if (!est.alDia && tasa > 0) { txt(`Bs ${fmt(est.debe * tasa)} a la tasa de hoy (Bs ${fmt(tasa)} por $)`, W - pad, y, f(600, 28), "#475569", "right"); y += 46; }
+  if (promesa && !est.alDia) { txt(`📅 Fecha acordada de pago: ${diaLargo(promesa)}`, pad, y, f(600, 30), accent); y += 50; }
+  txt(`Generado el ${nowFmt()} · Hecho con ${app}`, pad, H - pad - 20, f(500, 22), "#94a3b8");
+  return cv;
+}
+/** Hoja con el estado de cuenta: carga el historial completo del cliente antes de dibujar. */
+function sheetEstadoCuenta({ id, app, accent, negocio, cliente, phone, load, movs, debe, promesa }) {
+  let all = false, est = null;
+  openSheet(`🧾 Estado de cuenta`, `<p class="note"><b>${esc(cliente)}</b></p>
+    <label class="chk" style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" id="ec-all"> Ver todo el historial</label>
+    <div id="ec-body"><div class="empty">⏳ Cargando todo el historial de ${esc(cliente)}…</div></div>
+    <div class="err" id="ec-err"></div>
+    <button class="btn" id="ec-wa" disabled>💬 Mandar por WhatsApp</button><div class="gap"></div>
+    <div class="two"><button class="btn sec" id="ec-dl" disabled>⬇️ Guardar imagen</button><button class="btn sec" id="ec-sh" disabled>📤 Compartir</button></div>`);
+  const fname = () => `estado-cuenta-${String(cliente).toLowerCase().replace(/[^a-z0-9áéíóúñ]+/gi, "-").replace(/^-|-$/g, "") || "cliente"}-${dayKey(Date.now())}.png`;
+  const canvas = () => estadoCanvas({ app, negocio, cliente, est, tasa: S.tasa, promesa, all, accent });
+  const png = () => new Promise((ok, ko) => { const cv = canvas(); if (cv.noDraw || !cv.toBlob) return ko(new Error("sin imagen")); try { cv.toBlob((b) => (b ? ok(b) : ko(new Error("sin imagen"))), "image/png"); } catch (e) { ko(e); } });
+  const shortText = () => est.alDia ? `Hola ${cliente}, te paso tu estado de cuenta. ¡Estás al día! 🙏` : `Hola ${cliente}, te paso tu estado de cuenta. Debes ${m2(est.debe)}${S.tasa > 0 ? ` (Bs ${fmt(est.debe * S.tasa)})` : ""}. ¡Gracias! 🙏`;
+  const draw = () => {
+    const body = document.getElementById("ec-body"); if (!body) return;
+    est = estadoCuenta(movs(), { all, debe: debe() });
+    let prev = ""; try { const cv = canvas(); const u = !cv.noDraw && cv.toDataURL ? cv.toDataURL("image/png") : ""; if (u && u.startsWith("data:image/png")) prev = `<img src="${u}" alt="Estado de cuenta" style="width:100%;border-radius:12px;border:1px solid var(--border);margin:8px 0">`; } catch {}
+    body.innerHTML = `${prev}<div class="list" id="ec-sum">
+      <div class="row"><div class="l"><div class="t">${est.rows.length} movimiento${est.rows.length === 1 ? "" : "s"}</div><div class="s">${all ? "Todo el historial" : est.desde ? "Desde " + esc(diaLargo(est.desde)) : "Sin movimientos"}</div></div></div>
+      <div class="row"><div class="l"><div class="t">Total fiado</div></div><div class="r"><div class="a red">${m2(est.totalFiado)}</div></div></div>
+      <div class="row"><div class="l"><div class="t">Total abonado</div></div><div class="r"><div class="a green">${m2(est.totalAbonado)}</div></div></div>
+      <div class="row"><div class="l"><div class="t"><b>${est.alDia ? "Está al día" : "DEBE AHORA"}</b></div></div><div class="r"><div class="a ${est.alDia ? "green" : "red"}">${est.alDia ? "✅" : m2(est.debe)}</div>${!est.alDia && S.tasa > 0 ? `<div class="s">Bs ${fmt(est.debe * S.tasa)}</div>` : ""}</div></div></div>`;
+    ["ec-wa", "ec-dl", "ec-sh"].forEach((k) => { const b = document.getElementById(k); if (b) b.disabled = false; });
+  };
+  document.getElementById("ec-all").onchange = (e) => { all = e.target.checked; if (est) draw(); };
+  const err = (m) => { const e = document.getElementById("ec-err"); if (e) e.textContent = m; };
+  Promise.resolve().then(load).catch(() => err("No se pudo cargar todo el historial (¿sin internet?). Se muestra lo que hay en el teléfono.")).finally(draw);
+  document.getElementById("ec-dl").onclick = async () => { try { dlBlob(await png(), fname()); toast("Imagen guardada"); } catch { err("Este teléfono no pudo crear la imagen."); } };
+  const shareFile = async (text) => { const b = await png(); const fl = new File([b], fname(), { type: "image/png" }); if (navigator.canShare && navigator.canShare({ files: [fl] })) { await navigator.share({ files: [fl], text }); return true; } return b; };
+  document.getElementById("ec-wa").onclick = async () => {
+    const text = shortText();
+    try { const r = await shareFile(text); if (r === true) return; dlBlob(r, fname()); toast("Imagen guardada: adjúntala en el chat"); }
+    catch (e) { if (e && e.name === "AbortError") return; }
+    window.open(P.waLink(phone, text) || "https://wa.me/?text=" + encodeURIComponent(text), "_blank", "noopener");
+  };
+  document.getElementById("ec-sh").onclick = async () => {
+    const text = shortText();
+    try { const r = await shareFile(text); if (r === true) return; if (navigator.share) { await navigator.share({ text }); return; } dlBlob(r, fname()); toast("Imagen guardada"); }
+    catch (e) { if (e && e.name === "AbortError") return; err("No se pudo compartir; usa «Guardar imagen»."); }
+  };
+}
+
 // ---------- eventos ----------
 const WRITE_ACTS = new Set(["add", "cobrar", "suelto", "producto-nuevo", "producto", "compra", "subir", "gasto", "cliente-nuevo", "save-neg", "borrar-gasto", "import-json", "proveedores", "tasa", "scan-caja"]);
 document.addEventListener("click", async (ev) => {
@@ -1339,6 +1701,8 @@ document.addEventListener("click", async (ev) => {
   else if (a === "borrar-gasto") { if (confirm("¿Borrar este gasto?")) fire(S.fb.F.deleteDoc(userDoc("gastos", id)), "Gasto borrado"); }
   else if (a === "cliente-nuevo") sheetClienteNuevo();
   else if (a === "cliente") sheetCliente(id);
+  else if (a === "cobro-wa") cobroWa(id);
+  else if (a === "pedido") sheetPedido();
   else if (a === "cierre") sheetCierre();
   else if (a === "save-neg") fire(S.fb.F.setDoc(settingsRef(), { negocio: val("m-neg").trim() }, { merge: true }), "Nombre guardado ✅");
   else if (a === "export-json") exportJson();
@@ -1349,6 +1713,7 @@ document.addEventListener("click", async (ev) => {
   else if (a === "plan") changePlan(id, Number(el.dataset.m));
   else if (a === "precio") sheetPrecio(id);
   else if (a === "st") changeStatus(id, el.dataset.st);
+  else if (a === "uso-load") loadUsoAdmin();
 });
 // búsqueda en vivo sin perder el foco
 document.addEventListener("input", (ev) => {
@@ -1366,4 +1731,4 @@ document.addEventListener("keydown", (ev) => {
 });
 
 if (!globalThis.__MB_NO_BOOT) boot();
-export const __test = { S, render, boot, loadFull, ensureBase, allData };
+export const __test = { S, render, boot, loadFull, ensureBase, allData, usage: () => USAGE };

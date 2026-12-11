@@ -179,7 +179,7 @@ export function buildSale({ lines, payments, tasa, fiado = false, customer = nul
  *  (así la app solo escucha lo reciente y las deudas siguen exactas). */
 export function debts(customers = [], sales = [], abonos = [], base = null) {
   const d = {};
-  for (const c of customers) d[c.id] = { id: c.id, name: c.name, phone: c.phone || "", fiado: 0, paid: 0, balance: 0, last: 0 };
+  for (const c of customers) d[c.id] = { id: c.id, name: c.name, phone: c.phone || "", promesa: Number(c.promesa) || null, promesaNota: c.promesaNota || "", fiado: 0, paid: 0, balance: 0, last: 0 };
   const get = (id, name) => d[id] || (d[id] = { id, name: name || "Cliente", phone: "", fiado: 0, paid: 0, balance: 0, last: 0 });
   const asOf = base ? num(base.asOf) : -Infinity;
   if (base && base.c) for (const [id, v] of Object.entries(base.c)) { if (!d[id] && !(num(v?.f) - num(v?.p) > 0.004)) continue; const x = get(id, v?.n); x.fiado += num(v?.f); x.paid += num(v?.p); }
@@ -334,4 +334,96 @@ export function searchProducts(products, q) {
   const t = String(q || "").trim().toLowerCase();
   if (!t) return products;
   return products.filter((p) => (p.name || "").toLowerCase().includes(t) || (p.category || "").toLowerCase().includes(t) || (p.barcode && String(p.barcode) === t));
+}
+
+// ---------- 📅 fecha prometida de pago («Me paga el…») ----------
+const DIAS_C = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"], MESES_C = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+const keyToUTC = (k) => { const [y, m, d] = k.split("-").map(Number); return new Date(Date.UTC(y, m - 1, d)); };
+/** Día que corresponde a cada botón rápido (hora de Venezuela). viernes: el que viene (hoy si es viernes); 15: el próximo 15 (hoy si es 15); fin: último día del mes. */
+export function promesaQuick(kind, now = Date.now()) {
+  const dt = keyToUTC(dayKey(now)), d = dt.getUTCDate();
+  if (kind === "manana") dt.setUTCDate(d + 1);
+  else if (kind === "viernes") dt.setUTCDate(d + ((5 - dt.getUTCDay() + 7) % 7));
+  else if (kind === "15") { if (d > 15) dt.setUTCMonth(dt.getUTCMonth() + 1, 15); else dt.setUTCDate(15); }
+  else if (kind === "fin") dt.setUTCMonth(dt.getUTCMonth() + 1, 0);
+  return keyMs(dt.toISOString().slice(0, 10));
+}
+/** «vie 12 dic» */
+export function diaCorto(ms) { const dt = keyToUTC(dayKey(ms)); return `${DIAS_C[dt.getUTCDay()]} ${dt.getUTCDate()} ${MESES_C[dt.getUTCMonth()]}`; }
+/** «12 dic 2026» */
+export function diaLargo(ms) { const dt = keyToUTC(dayKey(ms)); return `${dt.getUTCDate()} ${MESES_C[dt.getUTCMonth()]} ${dt.getUTCFullYear()}`; }
+/** Clasifica la fecha prometida: atrasado (antes de hoy), hoy, proximo (1–7 días) o luego. */
+export function promesaInfo(promesa, now = Date.now()) {
+  const p = Number(promesa); if (!(p > 0)) return null;
+  const diff = Math.round((keyToUTC(dayKey(p)) - keyToUTC(dayKey(now))) / 864e5);
+  const cls = diff < 0 ? "atrasado" : diff === 0 ? "hoy" : diff <= 7 ? "proximo" : "luego";
+  const label = diff < 0 ? `hace ${-diff} día${diff === -1 ? "" : "s"}` : diff === 0 ? "hoy" : diff === 1 ? "mañana" : diaCorto(p);
+  return { diff, cls, label, dia: diaCorto(p) };
+}
+/** Quién debe y prometió pagar, separado en atrasados / hoy / próximos 7 días / más adelante. Sin deuda, la fecha no cuenta. */
+export function cobrosList(debts, now = Date.now()) {
+  const out = { atrasados: [], hoy: [], proximos: [], luego: [] };
+  for (const d of Object.values(debts || {})) {
+    if (!(Number(d.balance) > 0.004)) continue;
+    const info = promesaInfo(d.promesa, now); if (!info) continue;
+    const x = { ...d, info };
+    ({ atrasado: out.atrasados, hoy: out.hoy, proximo: out.proximos, luego: out.luego })[info.cls].push(x);
+  }
+  const byDate = (a, b) => a.promesa - b.promesa || b.balance - a.balance;
+  out.atrasados.sort(byDate); out.hoy.sort((a, b) => b.balance - a.balance); out.proximos.sort(byDate); out.luego.sort(byDate);
+  return out;
+}
+
+// ---------- 🧾 estado de cuenta de un cliente ----------
+/** movs: [{ at, t: "fiado" | "abono", usd, txt }]. debe = lo que debe de verdad (si el historial no lo explica todo, sale una fila «Saldo anterior»).
+ *  Por defecto solo el ciclo actual: desde la última vez que quedó en cero. all = todo el historial. */
+export function estadoCuenta(movs, { all = false, debe = null } = {}) {
+  const list = (movs || []).filter((m) => Number(m.usd) > 0).sort((a, b) => (a.at || 0) - (b.at || 0));
+  const sum = list.reduce((a, m) => a + (m.t === "fiado" ? Number(m.usd) : -Number(m.usd)), 0);
+  const rows = []; let saldo = 0, start = 0;
+  if (debe != null && Math.abs(Number(debe) - sum) > 0.004) { saldo = r2(Number(debe) - sum); rows.push({ at: list[0]?.at ?? null, t: "anterior", usd: saldo, txt: "Saldo anterior", saldo }); }
+  for (const m of list) {
+    saldo = r2(saldo + (m.t === "fiado" ? Number(m.usd) : -Number(m.usd)));
+    rows.push({ ...m, usd: r2(m.usd), saldo });
+    if (saldo <= 0.004) start = rows.length;
+  }
+  const alDia = saldo <= 0.004;
+  const shown = all ? rows : rows.slice(start);
+  let totalFiado = 0, totalAbonado = 0, anterior = 0;
+  for (const r of shown) { if (r.t === "fiado") totalFiado += r.usd; else if (r.t === "abono") totalAbonado += r.usd; else anterior += r.usd; }
+  return { rows: shown, totalFiado: r2(totalFiado), totalAbonado: r2(totalAbonado), anterior: r2(anterior), debe: r2(Math.max(0, saldo)), alDia, ciclo: !all && start > 0, desde: shown[0]?.at ?? null, total: rows.length };
+}
+
+// ---------- 🛒 lista de compras al proveedor ----------
+/** Sugerencia de pedido: productos con stock ≤ mínimo (y, si se pide, los que se acaban en ≤7 días).
+ *  Promedio diario = lo vendido en los últimos `dias` días ÷ días con datos (si la tienda es nueva, los días que haya).
+ *  Cantidad = max(0, ⌈promedio × cobertura + mínimo − stock⌉); en kg se redondea hacia arriba a 0,5. */
+export function sugerirCompra(products = [], sales = [], { cobertura = 7, dias = 14, incluirPronto = false, now = Date.now(), desde = null } = {}) {
+  const today = keyMs(dayKey(now)), start = today - (dias - 1) * 864e5;
+  const rec = sales.filter((s) => num(s.at) >= start && num(s.at) <= now);
+  const first = Math.max(start, desde != null ? keyMs(dayKey(desde)) : rec.reduce((a, s) => Math.min(a, num(s.at)), Infinity));
+  const span = rec.length && Number.isFinite(first) ? Math.min(dias, Math.round((today - keyMs(dayKey(first))) / 864e5) + 1) : 0;
+  const sold = {};
+  for (const s of rec) for (const i of s.items || []) if (i.productId) sold[i.productId] = (sold[i.productId] || 0) + num(i.qty);
+  const items = [];
+  for (const p of products) {
+    const stock = num(p.stock), min = num(p.minStock), avg = span > 0 ? (sold[p.id] || 0) / span : 0;
+    const quedan = avg > 0 ? Math.max(0, stock) / avg : Infinity;
+    const bajo = min > 0 && stock <= min, pronto = avg > 0 && quedan <= 7;
+    if (!(bajo || (incluirPronto && pronto))) continue;
+    const raw = Math.max(0, avg * cobertura + min - stock);
+    const qty = p.unit === "kg" ? Math.ceil(raw * 2 - 1e-9) / 2 : Math.ceil(raw - 1e-9);
+    items.push({ id: p.id, name: p.name || "Producto", unit: p.unit || "unidad", category: (p.category || "").trim(), stock, min, avg: r4(avg), quedan: Number.isFinite(quedan) ? r2(quedan) : null, qty: Math.max(0, qty), cost: num(p.cost), bajo, pronto });
+  }
+  items.sort((a, b) => (b.bajo - a.bajo) || (a.name || "").localeCompare(b.name || ""));
+  return { items, span };
+}
+const qtyTxt = (n) => (Number(n) || 0).toLocaleString("es-VE", { maximumFractionDigits: 3 });
+/** Mensaje de WhatsApp para el proveedor. items: [{ name, unit, qty, cost }] (solo los marcados). */
+export function pedidoMensaje({ negocio = "la bodega", items = [], costos = false, tasa = 0 }) {
+  const m$ = (n) => "$" + r2(n).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const lines = items.filter((i) => num(i.qty) > 0).map((i) => `• ${qtyTxt(i.qty)}${i.unit === "kg" ? " kg" : i.unit === "paquete" ? " paq." : ""} ${i.name}${costos && num(i.cost) > 0 ? ` — ${m$(i.qty * i.cost)}` : ""}`);
+  let t = `Hola, para pedido de ${negocio}:\n${lines.join("\n")}`;
+  if (costos) { const tot = items.reduce((a, i) => a + (num(i.qty) > 0 ? num(i.qty) * num(i.cost) : 0), 0); t += `\n\nTotal estimado: ${m$(tot)}${tasa > 0 ? ` (Bs ${(r2(tot) * tasa).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ""}`; }
+  return t + "\n\n¡Gracias!";
 }
