@@ -76,6 +76,31 @@ export function margin(cost, priceUsd) {
   if (!(pr > 0)) return null;
   return ((pr - c) / pr) * 100;
 }
+/** 📦 Compré por bulto/gavera: costo por unidad y precio con % de ganancia (sobre el costo).
+ *  Ej: gavera de 24 en Bs 1.000 → costo Bs 41,67; con 20 % se vende en Bs 50 y se ganan Bs 200.
+ *  precioVenta directo manda sobre pct. Bs redondea a entero; $ a 2 decimales. */
+export function bultoCalc({ moneda = "bs", total, bultos, porBulto, pct = null, precioVenta = null, tasa = 0 } = {}) {
+  total = Number(total); bultos = Number(bultos); porBulto = Number(porBulto); tasa = Number(tasa) || 0;
+  if (!(total > 0 && bultos > 0 && porBulto > 0)) return null;
+  const totalUnidades = bultos * porBulto;
+  const costoUnidad = total / totalUnidades;
+  let precioRaw;
+  if (Number(precioVenta) > 0) precioRaw = Number(precioVenta);
+  else if (pct != null && Number.isFinite(Number(pct)) && Number(pct) > -100) precioRaw = costoUnidad * (1 + Number(pct) / 100);
+  else return null;
+  const precioUnidad = moneda === "bs" ? Math.round(precioRaw) : Math.round(precioRaw * 100) / 100;
+  const gananciaUnidad = precioUnidad - costoUnidad;
+  const gananciaTotal = gananciaUnidad * totalUnidades;
+  const totalVenta = precioUnidad * totalUnidades;
+  const enUsd = (n) => (moneda === "usd" ? n : tasa > 0 ? n / tasa : null);
+  const enBs = (n) => (moneda === "bs" ? n : tasa > 0 ? n * tasa : null);
+  return { moneda, total, bultos, porBulto, totalUnidades, costoUnidad, precioUnidad, gananciaUnidad, gananciaTotal, totalVenta,
+    pctEfectivo: costoUnidad > 0 ? (precioUnidad / costoUnidad - 1) * 100 : 0,
+    costoUnidadUsd: enUsd(costoUnidad), costoUnidadBs: enBs(costoUnidad),
+    precioUnidadUsd: enUsd(precioUnidad), precioUnidadBs: enBs(precioUnidad),
+    gananciaTotalUsd: enUsd(gananciaTotal), gananciaTotalBs: enBs(gananciaTotal),
+    totalVentaUsd: enUsd(totalVenta), totalVentaBs: enBs(totalVenta) };
+}
 export const lowStock = (products) => products.filter((p) => num(p.minStock) > 0 && num(p.stock) <= num(p.minStock)).sort((a, b) => num(a.stock) - num(b.stock));
 
 /** Subir precios X% (todos o de una categoría). Devuelve [{ id, upd }] solo de los que cambian. */
