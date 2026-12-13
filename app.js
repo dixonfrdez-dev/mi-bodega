@@ -900,13 +900,16 @@ function wireBulto(p) {
     const r = get();
     if (!r) { el.innerHTML = "Escribe cuánto pagaste en total, cuántos bultos/gaveras son, cuántas unidades trae cada uno y el % (o el precio de venta)."; return; }
     const m = r.moneda;
-    const otraC = m === "bs" ? (r.costoUnidadUsd != null ? ` (≈ ${usd(r.costoUnidadUsd)})` : "") : (r.costoUnidadBs != null ? ` (≈ ${bs(r.costoUnidadBs)})` : "");
-    const otraP = m === "bs" ? (r.precioUnidadUsd != null ? ` (≈ ${usd(r.precioUnidadUsd)})` : "") : (r.precioUnidadBs != null ? ` (≈ ${bs(r.precioUnidadBs)})` : "");
+    const both = (u, b) => [u != null ? `<b>${usd(u)}</b>` : "", b != null ? `<b>${bs(b)}</b>` : ""].filter(Boolean).join(" · ");
+    const gU = r.precioUnidadUsd != null && r.costoUnidadUsd != null ? r.precioUnidadUsd - r.costoUnidadUsd : null;
+    const gB = r.precioUnidadBs != null && r.costoUnidadBs != null ? r.precioUnidadBs - r.costoUnidadBs : null;
     const pctTxt = r.input.precioVenta ? ` (${fmt(r.pctEfectivo, 1)} % sobre el costo)`
       : Math.abs(r.pctEfectivo - r.input.pct) > 0.05 ? ` (con el redondeo te queda ${fmt(r.pctEfectivo, 1)} %)` : "";
-    el.innerHTML = `Son <b>${qtyFmt(r.totalUnidades)} unidades</b>. Cada una te sale en <b>${money(r.costoUnidad, m)}</b>${otraC}.<br>
-      Véndela en <b>${money(r.precioUnidad, m)}</b>${otraP} y ganas <b class="${r.gananciaTotal >= 0 ? "green" : "red"}">${money(r.gananciaUnidad, m)} por unidad · ${money(r.gananciaTotal, m)} en total</b>${pctTxt}.<br>
-      Venta total: <b>${money(r.totalVenta, m)}</b>${m === "bs" && !(S.tasa > 0) ? `<br><span class="red">⚠️ Pon la tasa del día para poder guardarlo en $.</span>` : ""}`;
+    el.innerHTML = `Son <b>${qtyFmt(r.totalUnidades)} unidades</b>.<br>
+      Costo por unidad: ${both(r.costoUnidadUsd, r.costoUnidadBs)}<br>
+      💵 Véndela en: ${both(r.precioUnidadUsd, r.precioUnidadBs)} por unidad<br>
+      Ganas <b class="${r.gananciaTotal >= 0 ? "green" : "red"}">${both(gU, gB)} por unidad · ${both(r.gananciaTotalUsd, r.gananciaTotalBs)} en total</b>${pctTxt}.<br>
+      Venta total: ${both(r.totalVentaUsd, r.totalVentaBs)}${!(S.tasa > 0) ? `<br><span class="red">⚠️ Pon la tasa del día para verlo en ${m === "bs" ? "$ y poder guardarlo" : "bolívares"}.</span>` : ""}`;
   };
   box.querySelectorAll("[data-bmon]").forEach((b) => (b.onclick = () => { moneda = b.dataset.bmon; box.querySelectorAll("[data-bmon]").forEach((x) => x.classList.toggle("on", x === b)); prev(); }));
   box.querySelectorAll("[data-bpct]").forEach((b) => (b.onclick = () => {
