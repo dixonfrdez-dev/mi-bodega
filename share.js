@@ -32,7 +32,7 @@ const priceStr = (p) => {
 export function shareMessage(key, price = null) {
   const a = APPS[key];
   const ps = priceStr(price);
-  return `Te paso ${a.name} ${a.emoji}: ${a.pitch}. 7 días de prueba gratis${ps ? `, luego ${ps} al mes` : ""}. ` +
+  return `Te paso ${a.name} ${a.emoji}: ${a.pitch}. 5 días de prueba gratis${ps ? `, luego ${ps} al mes` : ""}. ` +
     `Entra aquí: ${a.url} — se instala en el teléfono desde el menú de Chrome (⋮) «Agregar a pantalla principal».`;
 }
 

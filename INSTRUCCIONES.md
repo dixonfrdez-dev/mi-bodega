@@ -21,7 +21,7 @@ App instalable (PWA) para bodegas y mini mercados en Venezuela. Usa el mismo pro
 - **📊 Reportes**: ganancia de hoy, la semana o el mes (venta − costo − gastos), cobros por método, lo que más se vende y los productos sin movimiento. Ahí también se anula una venta, y el inventario vuelve.
 - **🧮 Cierre de caja**: totales por método, fiado dado, abonos y gastos. Calcula el efectivo esperado en $ y Bs (fondo + efectivo − vuelto − gastos en efectivo) y lo compara con lo contado para dar la diferencia. Se puede guardar como imagen, compartir o mandar por WhatsApp.
 - **☰ Más**: nombre del negocio, tasa (BCV $, BCV €, paralelo o manual), compras y proveedores, gastos, respaldo (Excel, JSON y cargar JSON), compartir la app e instalar.
-- **👑 Admin**: aprobar o bloquear usuarios, +1 mes, +3 meses, Quitar, 💝 Gratis siempre, 💲 Precio especial y Ajustes de cobro. Son 7 días gratis desde que apruebas a alguien. Si se vence, la persona solo puede ver sus datos y bajar el respaldo.
+- **👑 Admin**: aprobar o bloquear usuarios, +1 mes, +3 meses, Quitar, 💝 Gratis siempre, 💲 Precio especial y Ajustes de cobro. Son 5 días gratis desde que apruebas a alguien. Si se vence, la persona solo puede ver sus datos y bajar el respaldo.
 - Hay 5 estilos: 🏪 Bodega (el de siempre), 🌸 Rosa, 💜 Lila, 🎩 Marino y 🖤 Ejecutivo.
 
 ## Actualizar

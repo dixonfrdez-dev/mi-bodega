@@ -1,10 +1,11 @@
 // Plan / suscripción — compartido por «Cuentas P2P» y «Cuentas de Ventas».
 // Debe dar EXACTAMENTE lo mismo que la función planOk() de firestore.rules.
-export const TRIAL_DAYS = 7;
+export const TRIAL_DAYS = 5; // prueba gratis de usuarios nuevos (desde el 14 dic 2026)
 export const DAY = 864e5;
-// Usuarios que ya existían antes del cobro (sin trialEnds): prueba hasta 7 días después del lanzamiento.
+// Usuarios legacy (sin trialEnds): conservan su prueba original de 7 días desde el lanzamiento,
+// aunque la prueba nueva bajó a 5 días. No usar TRIAL_DAYS aquí o se les acorta.
 export const LAUNCH_MS = Date.UTC(2026, 11, 9, 4); // 9 dic 2026 00:00 hora de Caracas
-export const LEGACY_END_MS = LAUNCH_MS + TRIAL_DAYS * DAY; // 16 dic 2026 00:00 Caracas = 1797393600000
+export const LEGACY_END_MS = LAUNCH_MS + 7 * DAY; // 16 dic 2026 00:00 Caracas = 1797393600000 (fijo)
 
 export const tsMs = (v) => {
   if (v == null) return null;
@@ -22,7 +23,8 @@ export function planState(p, now = Date.now(), owner = false) {
   const paid = tsMs(p?.paidUntil);
   if (paid && paid > now) return { kind: "paid", active: true, until: paid, daysLeft: Math.ceil((paid - now) / DAY) };
   const hasTrial = !!p && Object.prototype.hasOwnProperty.call(p, "trialEnds") && p.trialEnds != null;
-  const trial = hasTrial ? tsMs(p.trialEnds) : Math.max(LEGACY_END_MS, (tsMs(p?.createdAt) || 0) + TRIAL_DAYS * DAY);
+  // Sin trialEnds = legacy: 7 días desde el registro, igual que planOk() en firestore.rules.
+  const trial = hasTrial ? tsMs(p.trialEnds) : Math.max(LEGACY_END_MS, (tsMs(p?.createdAt) || 0) + 7 * DAY);
   if (trial && trial > now) return { kind: "trial", active: true, until: trial, daysLeft: Math.ceil((trial - now) / DAY) };
   return { kind: "expired", active: false, until: Math.max(paid || 0, trial || 0) || null, wasPaid: !!paid };
 }
