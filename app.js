@@ -21,7 +21,7 @@ const $toast = document.getElementById("toast");
 
 // ---------- utilidades ----------
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const { r2, parseNum, METHODS, METHOD_KEYS, curOf } = C;
+const { r2, parseNum, METHODS, METHOD_KEYS, METHOD_KEYS_SIN_CASHEA, curOf } = C;
 const fmt = (n, d = 2) => (Number(n) || 0).toLocaleString("es-VE", { minimumFractionDigits: d, maximumFractionDigits: d });
 const usd = (n) => (n < 0 ? "−$" : "$") + fmt(Math.abs(n));
 const bs = (n) => (n < 0 ? "−Bs " : "Bs ") + fmt(Math.abs(n));
@@ -730,7 +730,7 @@ function salesList(sales, limit = 0, withDel = false) {
   return `<div class="list">${arr.map((s) => {
     const met = (s.payments || []).map((p) => METHODS[p.method]?.label || p.method).join(" + ");
     return `<div class="row ${s.fiadoUsd > 0 ? "fiado" : "sale"} tap" data-act="venta-ver" data-id="${esc(s.id)}"><div class="l"><div class="t">${esc((s.items || []).map((i) => i.name).slice(0, 3).join(", "))}${(s.items || []).length > 3 ? "…" : ""}</div>
-      <div class="s">${timeFmt(s.at)} · ${esc(met || "")}${s.fiadoUsd > 0 ? `${met ? " + " : ""}Fiado a ${esc(s.customerName || "")}` : ""}</div></div>
+      <div class="s">${timeFmt(s.at)} · ${esc(met || "")}${s.fiadoUsd > 0 ? `${met ? " + " : ""}Fiado a ${esc(s.customerName || "")}` : ""}${C.casheaPendiente(s) > 0 ? ` · 🛍️ Cashea por cobrar ${usd(C.casheaPendiente(s))}` : ""}</div></div>
       <div class="r"><div class="a">${usd(s.totalUsd)}</div><div class="s green">+${usd(s.profitUsd || 0)}</div></div></div>`;
   }).join("")}</div>`;
 }
@@ -794,9 +794,26 @@ function cobrosAviso() {
 }
 
 // ---------- REPORTES ----------
+function gananciaProductoCard(src, gpNeed) {
+  const { rows, totals: t } = C.gananciaPorProducto({ ...src, base: baseReady() ? S.base : null, cutoff: S.cutoff }, S.period);
+  const signed = (n) => `${n >= 0 ? "+" : "−"}${usd(Math.abs(n))}`;
+  const margen = (m) => (m == null ? "" : ` · margen ${fmt(m, 1)} %`);
+  const row = (r, bold = false) => `<div class="row" ${bold ? `style="border-top:2px solid var(--border)"` : ""}><div class="l"><div class="t">${bold ? `<b>${esc(r.name)}</b>` : esc(r.name)}</div>
+      <div class="s">${qtyFmt(r.unidades)}${unitSh(r.unit) ? " " + unitSh(r.unit) : ""} vendidos · vendido ${usd(r.vendido)}${margen(r.margen)}</div>
+      <div class="s">ganancia cobrada ${usd(r.gananciaCobrada)} · por cobrar ${usd(r.porCobrar)}</div></div>
+      <div class="r"><div class="a ${r.ganancia >= 0 ? "green" : "red"}">${bold ? `<b>${signed(r.ganancia)}</b>` : signed(r.ganancia)}</div><div class="s">${S.tasa > 0 ? bs(r.ganancia * S.tasa) : ""}</div></div></div>`;
+  return `<div class="card" id="gp-card"><h3>🏆 Ganancia por producto</h3>
+    ${gpNeed ? `<p class="note">⏳ Sumando lo fiado de antes… (necesita internet)</p>` : ""}
+    ${rows.length ? `<div class="list">${rows.map((r) => row(r)).join("")}${row({ ...t, name: "Total", unit: "unidad" }, true)}</div>`
+      : `<div class="empty">Sin ventas en este período.</div>`}
+    <p class="note">La ganancia vendida es lo que ganaste al vender; la cobrada es la parte que ya te pagaron. Lo fiado cuenta como cobrado cuando te abonan, empezando por lo más viejo. Lo de Cashea pendiente también cuenta como por cobrar hasta que lo marques recibido.</p></div>`;
+}
 function viewReportes() {
   const per = { hoy: "Hoy", semana: "Semana", mes: "Mes", todo: "Todo" };
   const from = C.periodStart(S.period), RC = ["sales", "abonos", "gastos"];
+  // 🏆 lo cobrado se reparte desde lo fiado más viejo usando la base guardada
+  // (settings.base), sin cargar todo el historial. Solo falta si la base aún no llega.
+  const gpNeed = !baseReady() && !covered(0, ["sales", "abonos"]);
   const need = from < S.cutoff && !covered(from, RC);
   if (need) loadOld(from, RC).catch(() => {});
   const src = { products: S.data.products, sales: hist("sales"), abonos: hist("abonos"), gastos: hist("gastos") };
@@ -815,9 +832,10 @@ function viewReportes() {
     <div class="stat"><div class="k">Gastos</div><div class="v red">${usd(R.gastosUsd)}</div><div class="v2">${bsOnly(R.gastosUsd)}</div></div>
     <div class="stat"><div class="k">Fiado dado</div><div class="v red">${usd(K.fiadoUsd)}</div><div class="v2">${bsOnly(K.fiadoUsd)}</div></div>
     <div class="stat"><div class="k">Abonos cobrados</div><div class="v green">${usd(K.abonosUsd)}</div><div class="v2">${bsOnly(K.abonosUsd)}</div></div>
+    ${K.casheaPendienteUsd > 0 ? `<div class="stat"><div class="k">🛍️ Por cobrar a Cashea</div><div class="v red">${usd(K.casheaPendienteUsd)}</div><div class="v2">${bsOnly(K.casheaPendienteUsd)}</div></div>` : ""}
   </div>
   <div class="card"><h3>💳 Cobrado por método</h3>${methodRows(K.byMethod)}</div>
-  <div class="card"><h3>🏆 Lo que más se vende</h3>${R.top.length ? `<div class="list">${R.top.map((x, i) => `<div class="row"><div class="l"><div class="t">${i + 1}. ${esc(x.name)}</div><div class="s">${qtyFmt(x.qty)} vendidos</div></div><div class="r"><div class="a">${usd(x.venta)}</div><div class="s green">+${usd(x.ganancia)}</div></div></div>`).join("")}</div>` : `<div class="empty">Sin ventas en este período.</div>`}</div>
+  ${gananciaProductoCard(src, gpNeed)}
   <div class="card"><h3>💤 Sin movimiento en este período</h3>${R.sinMov.length ? `<div class="list">${R.sinMov.slice(0, 15).map((x) => `<div class="row"><div class="l"><div class="t">${esc(x.name)}</div><div class="s">${qtyFmt(x.stock)} en stock</div></div><div class="r"><div class="a">${usd(x.valor)}</div><div class="s">parado</div></div></div>`).join("")}</div>${R.sinMov.length > 15 ? `<p class="note">y ${R.sinMov.length - 15} más.</p>` : ""}` : `<div class="empty">Todo se movió 👏</div>`}</div>
   <div class="card"><h3>🧾 Ventas</h3><p class="note">Toca una venta para verla o anularla.</p>${salesList(src.sales.filter((s) => C.inPeriod(s.at, S.period)), 40)}</div>`;
 }
@@ -921,7 +939,7 @@ function wireBulto(p) {
   box.addEventListener("input", prev); prev();
   return { get, prev, moneda: () => moneda };
 }
-const methodOpts = (sel = "efectivo_usd", keys = METHOD_KEYS) => keys.map((k) => `<option value="${k}" ${k === sel ? "selected" : ""}>${METHODS[k].icon} ${METHODS[k].label} (${METHODS[k].cur === "VES" ? "Bs" : "$"})</option>`).join("");
+const methodOpts = (sel = "efectivo_usd", keys = METHOD_KEYS_SIN_CASHEA) => keys.map((k) => `<option value="${k}" ${k === sel ? "selected" : ""}>${METHODS[k].icon} ${METHODS[k].label} (${METHODS[k].cur === "VES" ? "Bs" : "$"})</option>`).join("");
 
 // ----- tasa -----
 function sheetTasa() {
@@ -1088,6 +1106,7 @@ function sheetCobrar() {
   openSheet("💰 Cobrar", `<div class="pay-total"><div class="big">${usd(t.usd)}</div><div class="sub">${S.tasa > 0 ? bs(t.bs) : "Sin tasa: solo puedes cobrar en $"}</div></div>
     <p class="note">Escribe cuánto te da en cada forma de pago (puedes combinar). Toca un nombre para poner el resto ahí.</p>
     <div class="paygrid">${METHOD_KEYS.map((k) => `<div class="payrow"><button class="paylbl" data-fill="${k}">${METHODS[k].icon} ${METHODS[k].label}</button><div class="numwrap"><input id="pay-${k}" class="in" type="text" inputmode="decimal" autocomplete="off" placeholder="${METHODS[k].cur === "VES" ? "Bs" : "$"}" ${METHODS[k].cur === "VES" && !(S.tasa > 0) ? "disabled" : ""}><button type="button" class="comma" data-comma="pay-${k}" aria-label="Poner coma">,</button></div></div>`).join("")}</div>
+    <div id="pay-cashea-box" style="display:none">${numField("pay-cashea-inicial", "Inicial que cobraste hoy ($)", "0", "")}<p class="note" id="pay-cashea-note"></p></div>
     <label class="chk"><input type="checkbox" id="pay-fiado"> 📒 Lo que falta queda <b>fiado</b></label>
     <div id="pay-fbox" style="display:none"><label class="f" for="pay-cli">¿A quién?</label><select id="pay-cli" class="in"><option value="">— Elige el cliente —</option>${custs.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}<option value="__new">+ Cliente nuevo…</option></select>
       <div id="pay-newbox" style="display:none"><input id="pay-newname" class="in" placeholder="Nombre del cliente"><input id="pay-newphone" class="in" type="tel" inputmode="tel" placeholder="Teléfono (opcional, para cobrarle por WhatsApp)"></div>
@@ -1097,10 +1116,15 @@ function sheetCobrar() {
     <div class="err" id="pay-err"></div><button class="btn big-btn" id="pay-ok">✅ Listo, vender</button>`);
   let vm = "efectivo_usd";
   const ov = document.getElementById("ov");
-  const pays = () => METHOD_KEYS.map((k) => ({ method: k, amount: parseNum(val("pay-" + k), { thousandsDot: METHODS[k].cur === "VES" }) })).filter((p) => p.amount > 0);
+  const pays = () => METHOD_KEYS.map((k) => ({ method: k, amount: parseNum(val("pay-" + k), { thousandsDot: METHODS[k].cur === "VES" }), ...(k === "cashea" ? { inicial: parseNum(val("pay-cashea-inicial")) || 0 } : {}) })).filter((p) => p.amount > 0);
   const isFiado = () => document.getElementById("pay-fiado").checked;
   const sync = () => {
     const st = C.settle(t.usd, pays(), S.tasa, { fiado: isFiado() });
+    const casAmt = parseNum(val("pay-cashea")) || 0, casIni = parseNum(val("pay-cashea-inicial")) || 0;
+    document.getElementById("pay-cashea-box").style.display = casAmt > 0 ? "" : "none";
+    if (casAmt > 0) document.getElementById("pay-cashea-note").innerHTML = casIni < 0 || casIni > casAmt + 0.005
+      ? `<span class="red">⚠️ La inicial no puede pasar del monto de Cashea (${usd(casAmt)}).</span>`
+      : `🛍️ Cashea: inicial hoy <b>${usd(Math.max(0, casIni))}</b> · por cobrar a Cashea <b>${usd(casAmt - Math.max(0, casIni))}</b>. La venta queda cerrada; lo pendiente no entra al efectivo.`;
     document.getElementById("pay-fbox").style.display = isFiado() ? "" : "none";
     document.getElementById("pay-newbox").style.display = val("pay-cli") === "__new" ? "" : "none";
     document.getElementById("pay-vbox").style.display = st.changeUsd > 0 ? "" : "none";
@@ -1148,19 +1172,32 @@ function sheetCobrar() {
     for (const [pid, q] of Object.entries(C.stockDelta(S.cart))) if (prodById(pid)) b.update(userDoc("products", pid), { stock: F.increment(-q) });
     fire(b.commit());
     S.cart = []; saveCart(); S.q = ""; closeSheet(); render();
-    toast(sale.change ? `Venta lista ✅ Vuelto: ${inCur(sale.change.amount, sale.change.cur)}` : sale.fiadoUsd > 0 ? `Venta lista ✅ Fiado ${usd(sale.fiadoUsd)} a ${sale.customerName}` : "Venta lista ✅");
+    const casPend = C.casheaPendiente(sale);
+    toast(sale.change ? `Venta lista ✅ Vuelto: ${inCur(sale.change.amount, sale.change.cur)}` : casPend > 0 ? `Venta lista ✅ 🛍️ Por cobrar a Cashea ${usd(casPend)}` : sale.fiadoUsd > 0 ? `Venta lista ✅ Fiado ${usd(sale.fiadoUsd)} a ${sale.customerName}` : "Venta lista ✅");
   });
 }
 function sheetVentaVer(id) {
   const s = S.data.sales.find((x) => x.id === id) || (S.old.sales || []).find((x) => x.id === id) || Object.values(S.custHist).flatMap((h) => h.sales).find((x) => x.id === id); if (!s) return;
+  const cas = C.casheaDe(s);
   openSheet("🧾 Venta", `<div class="s">${whenFmt(s.at)}${s.tasa ? ` · tasa ${bs(s.tasa)}` : ""}</div>
     <div class="list">${(s.items || []).map((i) => `<div class="row"><div class="l"><div class="t">${esc(i.name)}</div><div class="s">${qtyFmt(i.qty)}${i.unit === "kg" ? " kg" : ""} × ${usd(i.usd)}</div></div><div class="r"><div class="a">${usd(i.qty * i.usd)}</div></div></div>`).join("")}</div>
     <div class="kv"><span>Total</span><b>${usd(s.totalUsd)}${s.totalBs ? " · " + bs(s.totalBs) : ""}</b></div>
     <div class="kv"><span>Ganancia</span><b class="green">${usd(s.profitUsd || 0)}</b></div>
     ${(s.payments || []).map((p) => `<div class="kv"><span>${METHODS[p.method]?.icon || ""} ${esc(METHODS[p.method]?.label || p.method)}</span><b>${inCur(p.amount, p.cur)}</b></div>`).join("")}
     ${s.fiadoUsd > 0 ? `<div class="kv"><span>📒 Fiado a ${esc(s.customerName || "")}</span><b class="red">${usd(s.fiadoUsd)}</b></div>` : ""}
+    ${cas ? `<div class="kv"><span>🛍️ Cashea · inicial cobrada hoy</span><b>${usd(cas.inicial)}</b></div>
+    ${cas.pendiente > 0 ? `<div class="kv"><span>🛍️ Por cobrar a Cashea</span><b class="red">${usd(cas.pendiente)}</b></div><div class="gap"></div><button class="btn sec" id="v-cashea">🛍️ Marcar Cashea recibido</button>`
+      : cas.recibido > 0 ? `<div class="kv"><span>🛍️ Cashea</span><b class="green">Cashea recibido ✅</b></div>` : ""}` : ""}
     ${s.change ? `<div class="kv"><span>Vuelto (${esc(METHODS[s.change.method]?.label || "")})</span><b>${inCur(s.change.amount, s.change.cur)}</b></div>` : ""}
     <div class="gap"></div><button class="btn red-b" id="v-del">Anular venta (devuelve el inventario)</button>`);
+  on("v-cashea", () => {
+    if (readOnly()) return sheetPago();
+    if (!confirm(`¿Ya te llegó lo de Cashea (${usd(cas.pendiente)})? Se marcará como recibido.`)) return;
+    const payments = C.marcarCasheaRecibido(s);
+    s.payments = payments;
+    fire(S.fb.F.setDoc(userDoc("sales", id), { payments, casheaRecibidoAt: Date.now() }, { merge: true }), "Cashea recibido ✅");
+    closeSheet();
+  });
   on("v-del", () => {
     if (readOnly()) return sheetPago();
     if (!confirm("¿Anular esta venta? Se borra y los productos vuelven al inventario.")) return;
@@ -1418,6 +1455,7 @@ function sheetCierre() {
       <div class="kv"><span>Gastos</span><b class="red">−${usd(K.gastosUsd)}</b></div>
       <div class="kv"><span>📒 Fiado dado</span><b>${usd(K.fiadoUsd)}</b></div>
       <div class="kv"><span>💵 Abonos cobrados</span><b>${usd(K.abonosUsd)}</b></div>
+      ${K.casheaPendienteUsd > 0 ? `<div class="kv"><span>🛍️ Por cobrar a Cashea</span><b class="red">${usd(K.casheaPendienteUsd)}</b></div><p class="note">Lo de Cashea pendiente no está en el efectivo esperado: llega después a tu cuenta.</p>` : ""}
       <h3>Ventas por método (menos vuelto)</h3>${methodRows(K.byMethod)}
       ${Object.keys(K.abByMethod).length ? `<h3>Abonos por método</h3>${methodRows(K.abByMethod)}` : ""}
       <div class="kv big-kv"><span>Efectivo esperado</span><b>${usd(K.esperado.usd)} · ${bs(K.esperado.bs)}</b></div>
@@ -1445,7 +1483,7 @@ function sheetCierre() {
     if (readOnly()) return sheetPago();
     const { F } = S.fb, fondo = { usd: parseNum(val("k-fu")) || 0, bs: parseNum(val("k-fb"), { thousandsDot: true }) || 0 };
     const d = contado ? C.diferencia(K.esperado, contado) : null;
-    fire(F.setDoc(userDoc("cierres", day), { day, at: Date.now(), nSales: K.nSales, ventaUsd: K.ventaUsd, costoUsd: K.costoUsd, gastosUsd: K.gastosUsd, gananciaNeta: K.gananciaNeta, fiadoUsd: K.fiadoUsd, abonosUsd: K.abonosUsd, fondo, esperado: K.esperado, contado, diferencia: d, tasa: S.tasa || null }));
+    fire(F.setDoc(userDoc("cierres", day), { day, at: Date.now(), nSales: K.nSales, ventaUsd: K.ventaUsd, costoUsd: K.costoUsd, gastosUsd: K.gastosUsd, gananciaNeta: K.gananciaNeta, fiadoUsd: K.fiadoUsd, abonosUsd: K.abonosUsd, casheaPendienteUsd: K.casheaPendienteUsd, fondo, esperado: K.esperado, contado, diferencia: d, tasa: S.tasa || null }));
     fire(F.setDoc(settingsRef(), { fondo }, { merge: true }), "Cierre guardado ✅"); closeSheet();
   });
 }
@@ -1463,6 +1501,7 @@ function cierreCanvas(K, day, contado) {
   if (ms.length) ms.forEach(([k, m]) => rows.push({ t: `${METHODS[k]?.label || k}:  ${inCur(m.amount, curOf(k))}`, f: f(600, 36), c: "#dcfce7", h: 54 }));
   else rows.push({ t: "Nada cobrado", f: f(500, 34), c: "#bbf7d0", h: 54 });
   if (K.fiadoUsd > 0 || K.abonosUsd > 0) rows.push({ t: `📒 Fiado ${usd(K.fiadoUsd)}  ·  Abonos ${usd(K.abonosUsd)}`, f: f(600, 34), c: "#fde68a", h: 60, sep: true });
+  if (K.casheaPendienteUsd > 0) rows.push({ t: `🛍️ Por cobrar a Cashea ${usd(K.casheaPendienteUsd)}`, f: f(600, 34), c: "#fde68a", h: 60, sep: true });
   rows.push({ t: "💵 Efectivo esperado", f: f(700, 40), c: "#ffffff", h: 66, sep: true });
   rows.push({ t: `${usd(K.esperado.usd)}  ·  ${bs(K.esperado.bs)}`, f: f(700, 40), c: "#fdba74", h: 60 });
   if (contado) { const d = C.diferencia(K.esperado, contado);
@@ -1593,12 +1632,12 @@ export function excelSheets(data, tasa = 0) {
   const d = (ms) => (ms ? new Date(ms).toLocaleString("es-VE", { timeZone: TZ }) : "");
   return {
     Productos: data.products.map((p) => ({ Nombre: p.name, Categoría: p.category || "", Código: p.barcode || "", Unidad: p.unit || "unidad", "Costo $": p.cost || 0, "Precio $": C.r2(C.unitPrice(p, tasa).usd), "Precio Bs": C.r2(C.unitPrice(p, tasa).bs), "Bs fijo": p.bsFijo ? "sí" : "", Stock: p.stock || 0, "Stock mínimo": p.minStock || 0 })),
-    Ventas: data.sales.map((s) => ({ Fecha: d(s.at), Productos: (s.items || []).map((i) => `${C.r4(i.qty)} ${i.name}`).join(", "), "Total $": s.totalUsd, "Total Bs": s.totalBs, "Costo $": s.costUsd, "Ganancia $": s.profitUsd, Pagos: (s.payments || []).map((p) => `${METHODS[p.method]?.label || p.method} ${p.amount}`).join(" + "), "Fiado $": s.fiadoUsd || 0, Cliente: s.customerName || "", Vuelto: s.change ? `${s.change.amount} ${s.change.cur}` : "", Tasa: s.tasa || "" })),
+    Ventas: data.sales.map((s) => ({ Fecha: d(s.at), Productos: (s.items || []).map((i) => `${C.r4(i.qty)} ${i.name}`).join(", "), "Total $": s.totalUsd, "Total Bs": s.totalBs, "Costo $": s.costUsd, "Ganancia $": s.profitUsd, Pagos: (s.payments || []).map((p) => p.method === "cashea" ? `Cashea ${p.amount} (inicial ${C.casheaDe(s)?.inicial ?? 0}, por cobrar ${C.casheaPendiente(s)})` : `${METHODS[p.method]?.label || p.method} ${p.amount}`).join(" + "), "Cashea inicial $": C.casheaDe(s)?.inicial ?? "", "Por cobrar a Cashea $": C.casheaDe(s) ? C.casheaPendiente(s) : "", "Fiado $": s.fiadoUsd || 0, Cliente: s.customerName || "", Vuelto: s.change ? `${s.change.amount} ${s.change.cur}` : "", Tasa: s.tasa || "" })),
     Fiado: Object.values(C.debts(data.customers, data.sales, data.abonos)).map((x) => ({ Cliente: x.name, Teléfono: x.phone, "Fiado $": x.fiado, "Abonado $": x.paid, "Debe $": x.balance })),
     Abonos: data.abonos.map((a) => ({ Fecha: d(a.at), Cliente: a.customerName, Método: METHODS[a.method]?.label || a.method, Monto: a.amount, Moneda: a.cur, "En $": C.r2(a.usd) })),
     Compras: data.purchases.map((c) => ({ Fecha: d(c.at), Proveedor: c.supplierName || "", Productos: (c.items || []).map((i) => `${i.qty} ${i.name} a $${i.cost}`).join(", "), "Total $": c.totalUsd })),
     Gastos: data.gastos.map((g) => ({ Fecha: d(g.at), Concepto: g.concept, Método: METHODS[g.method]?.label || g.method, Monto: g.amount, Moneda: g.cur, "En $": C.r2(g.usd) })),
-    Cierres: data.cierres.map((k) => ({ Día: k.day, Ventas: k.nSales, "Vendido $": k.ventaUsd, "Ganancia neta $": k.gananciaNeta, "Esperado $": k.esperado?.usd, "Esperado Bs": k.esperado?.bs, "Contado $": k.contado?.usd ?? "", "Contado Bs": k.contado?.bs ?? "", "Diferencia $": k.diferencia?.usd ?? "", "Diferencia Bs": k.diferencia?.bs ?? "" })),
+    Cierres: data.cierres.map((k) => ({ Día: k.day, Ventas: k.nSales, "Vendido $": k.ventaUsd, "Ganancia neta $": k.gananciaNeta, "Esperado $": k.esperado?.usd, "Esperado Bs": k.esperado?.bs, "Contado $": k.contado?.usd ?? "", "Contado Bs": k.contado?.bs ?? "", "Diferencia $": k.diferencia?.usd ?? "", "Diferencia Bs": k.diferencia?.bs ?? "", "Por cobrar a Cashea $": k.casheaPendienteUsd ?? "" })),
   };
 }
 async function exportXlsx() {

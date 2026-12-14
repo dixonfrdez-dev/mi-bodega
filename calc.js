@@ -50,8 +50,11 @@ export const METHODS = {
   biopago: { label: "Biopago", cur: "VES", icon: "👆" },
   transferencia: { label: "Transferencia", cur: "VES", icon: "🏦" },
   zelle: { label: "Zelle", cur: "USD", icon: "🇺🇸" },
+  cashea: { label: "Cashea", cur: "USD", icon: "🛍️" },
 };
 export const METHOD_KEYS = Object.keys(METHODS);
+/** Cashea solo al cobrar una venta: no sirve para abonos de fiado ni gastos. */
+export const METHOD_KEYS_SIN_CASHEA = METHOD_KEYS.filter((k) => k !== "cashea");
 export const curOf = (m) => METHODS[m]?.cur || "USD";
 export const UNITS = { unidad: "unidad", kg: "kg", paquete: "paquete" };
 
@@ -60,6 +63,38 @@ export function payUsd(p, tasa) {
   const a = num(p?.amount);
   if (curOf(p?.method) === "USD") return a;
   return tasa > 0 ? a / tasa : 0;
+}
+
+// ---------- 🛍️ Cashea ----------
+// El cliente paga una inicial en caja y el resto lo paga en cuotas a Cashea, que se lo
+// pasa al comercio: la venta queda cerrada (no es fiado del cliente), pero lo que falta
+// es «por cobrar a Cashea», no dinero recibido. Pago guardado:
+// { method: "cashea", amount: total vendido por Cashea, inicial: cobrada hoy,
+//   pendiente: por cobrar a Cashea, recibido: lo que ya llegó después }
+export function casheaPago(p) {
+  if (p?.method !== "cashea") return null;
+  const total = r2(Math.max(0, num(p.amount)));
+  const inicial = r2(Math.max(0, Math.min(total, num(p.inicial))));
+  const recibido = r2(Math.max(0, Math.min(total - inicial, num(p.recibido))));
+  const pendiente = p.pendiente == null ? r2(total - inicial - recibido)
+    : r2(Math.max(0, Math.min(total - inicial - recibido, num(p.pendiente))));
+  return { total, inicial, recibido, pendiente, cobrado: r2(inicial + recibido) };
+}
+/** Resumen Cashea de una venta, o null si no se pagó con Cashea. */
+export function casheaDe(sale) {
+  const ps = (sale?.payments || []).map(casheaPago).filter(Boolean);
+  if (!ps.length) return null;
+  const t = { total: 0, inicial: 0, recibido: 0, pendiente: 0, cobrado: 0 };
+  for (const x of ps) for (const k of Object.keys(t)) t[k] = r2(t[k] + x[k]);
+  return t;
+}
+export const casheaPendiente = (sale) => casheaDe(sale)?.pendiente || 0;
+/** Pagos de la venta con Cashea marcado como recibido (pendiente en 0). */
+export function marcarCasheaRecibido(sale, at = Date.now()) {
+  return (sale?.payments || []).map((p) => {
+    const c = casheaPago(p);
+    return c ? { ...p, inicial: c.inicial, recibido: r2(c.total - c.inicial), pendiente: 0, recibidoAt: at } : p;
+  });
 }
 
 // ---------- productos ----------
@@ -187,12 +222,19 @@ export function buildSale({ lines, payments, tasa, fiado = false, customer = nul
   if (!lines.length) throw new Error("El carrito está vacío.");
   if (!st.ok) throw new Error("Falta por cobrar.");
   if (st.fiadoUsd > 0 && !customer) throw new Error("Elige a quién le fías.");
+  for (const p of payments) if (p.method === "cashea" && num(p.amount) > 0) {
+    if (num(p.amount) > t.usd + EPS) throw new Error("El monto de Cashea no puede pasar del total de la venta.");
+    const ini = num(p.inicial);
+    if (ini < -EPS || ini > num(p.amount) + EPS) throw new Error("La inicial de Cashea no puede pasar del monto de Cashea.");
+  }
   const vm = vueltoMethod || (vueltoCur === "VES" ? "efectivo_bs" : "efectivo_usd");
   return {
     at, tasa: tasa || null,
     items: lines.map((l) => ({ productId: l.productId, name: l.name, unit: l.unit, qty: l.qty, usd: l.usd, bs: l.bs, fixedBs: !!l.fixedBs, cost: l.cost })),
     totalUsd: t.usd, totalBs: t.bs, costUsd: t.cost, profitUsd: t.profit,
-    payments: payments.filter((p) => num(p.amount) > 0).map((p) => ({ method: p.method, amount: r2(p.amount), cur: curOf(p.method), usd: r4(payUsd(p, tasa)) })),
+    payments: payments.filter((p) => num(p.amount) > 0).map((p) => p.method === "cashea"
+      ? { method: p.method, amount: r2(p.amount), cur: "USD", usd: r4(payUsd(p, tasa)), inicial: r2(Math.max(0, num(p.inicial))), pendiente: r2(num(p.amount) - Math.max(0, num(p.inicial))), recibido: 0 }
+      : { method: p.method, amount: r2(p.amount), cur: curOf(p.method), usd: r4(payUsd(p, tasa)) }),
     fiadoUsd: st.fiadoUsd,
     customerId: st.fiadoUsd > 0 ? customer.id : null, customerName: st.fiadoUsd > 0 ? customer.name : null,
     change: st.changeUsd > 0 ? { usd: st.changeUsd, cur: curOf(vm), method: vm, amount: vueltoIn(st.changeUsd, curOf(vm), tasa) } : null,
@@ -247,6 +289,7 @@ export function mergeHist(full, live, cutoff) {
 
 /** Abono: monto en su moneda → $ */
 export function buildAbono({ customer, method, amount, tasa, at = Date.now() }) {
+  if (method === "cashea") throw new Error("Cashea solo se usa al cobrar una venta.");
   const usd = payUsd({ method, amount }, tasa);
   if (!(usd > 0)) throw new Error("Escribe cuánto pagó.");
   return { at, customerId: customer.id, customerName: customer.name, method, cur: curOf(method), amount: r2(amount), usd: r4(usd), tasa: tasa || null };
@@ -260,6 +303,7 @@ export function cobroMessage({ negocio = "la bodega", name, balanceUsd, tasa, ta
 
 // ---------- gastos ----------
 export function buildGasto({ concept, method, amount, tasa, at = Date.now() }) {
+  if (method === "cashea") throw new Error("Cashea solo se usa al cobrar una venta.");
   if (!String(concept || "").trim()) throw new Error("Escribe en qué gastaste.");
   const usd = payUsd({ method, amount }, tasa);
   if (!(usd > 0)) throw new Error("Escribe el monto.");
@@ -275,6 +319,7 @@ export function cierre({ sales = [], abonos = [], gastos = [] }, period, { now =
   const byMethod = {};
   for (const k of METHOD_KEYS) byMethod[k] = { amount: 0, usd: 0, n: 0 };
   let venta = 0, venBs = 0, costo = 0, nSales = 0, fiado = 0, abonosUsd = 0, gastosUsd = 0, items = 0;
+  let casheaPend = 0, casheaIni = 0, casheaRec = 0;
   const cash = { USD: num(fondo.usd), VES: num(fondo.bs) };
   const abByMethod = {}, gaByMethod = {};
   for (const s of sales) if (inPeriod(s.at, period, now)) {
@@ -282,8 +327,14 @@ export function cierre({ sales = [], abonos = [], gastos = [] }, period, { now =
     for (const it of s.items || []) items += it.unit === "kg" ? 1 : num(it.qty);
     for (const p of s.payments || []) {
       const m = byMethod[p.method] || (byMethod[p.method] = { amount: 0, usd: 0, n: 0 });
-      m.amount += num(p.amount); m.usd += num(p.usd); m.n++;
-      if (METHODS[p.method]?.cash) cash[curOf(p.method)] += num(p.amount);
+      const cas = casheaPago(p);
+      if (cas) { // solo cuenta lo ya recibido (inicial + lo que llegó); lo pendiente va aparte y no es efectivo
+        m.amount += cas.cobrado; m.usd += cas.cobrado; m.n++;
+        casheaPend += cas.pendiente; casheaIni += cas.inicial; casheaRec += cas.recibido;
+      } else {
+        m.amount += num(p.amount); m.usd += num(p.usd); m.n++;
+        if (METHODS[p.method]?.cash) cash[curOf(p.method)] += num(p.amount);
+      }
     }
     if (s.change && num(s.change.amount) > 0) {
       const vm = s.change.method || (s.change.cur === "VES" ? "efectivo_bs" : "efectivo_usd");
@@ -310,6 +361,7 @@ export function cierre({ sales = [], abonos = [], gastos = [] }, period, { now =
     period, nSales, items: r4(items), ventaUsd: r2(venta), ventaBs: r2(venBs), costoUsd: r2(costo),
     gananciaBruta: r2(bruta), gastosUsd: r2(gastosUsd), gananciaNeta: r2(bruta - gastosUsd),
     fiadoUsd: r2(fiado), abonosUsd: r2(abonosUsd), byMethod, abByMethod, gaByMethod,
+    casheaPendienteUsd: r2(casheaPend), casheaInicialUsd: r2(casheaIni), casheaRecibidoUsd: r2(casheaRec),
     esperado: { usd: r2(cash.USD), bs: r2(cash.VES) },
   };
 }
@@ -324,6 +376,7 @@ export function textoCierre(C, { negocio = "Mi Bodega", dia = "", tasa = 0, cont
     `Ganancia: ${$(C.gananciaBruta)} − gastos ${$(C.gastosUsd)} = ${$(C.gananciaNeta)}`];
   for (const [k, m] of Object.entries(C.byMethod)) if (Math.abs(m.amount) > EPS) lines.push(`${METHODS[k]?.label || k}: ${curOf(k) === "USD" ? $(m.amount) : B(m.amount)}`);
   if (C.fiadoUsd > 0) lines.push(`Fiado: ${$(C.fiadoUsd)}`);
+  if (C.casheaPendienteUsd > 0) lines.push(`🛍️ Por cobrar a Cashea: ${$(C.casheaPendienteUsd)} (no está en el efectivo)`);
   if (C.abonosUsd > 0) lines.push(`Abonos cobrados: ${$(C.abonosUsd)}`);
   lines.push(`Efectivo esperado: ${$(C.esperado.usd)} y ${B(C.esperado.bs)}`);
   if (contado) { const d = diferencia(C.esperado, contado); lines.push(`Contado: ${$(contado.usd)} y ${B(contado.bs)} · Diferencia: ${d.usd >= 0 ? "+" : ""}${$(d.usd)} / ${d.bs >= 0 ? "+" : ""}${B(d.bs)}`); }
@@ -333,9 +386,9 @@ export function textoCierre(C, { negocio = "Mi Bodega", dia = "", tasa = 0, cont
 // ---------- reportes ----------
 export function report({ products = [], sales = [], gastos = [] }, period, now = Date.now()) {
   const per = {};
-  let venta = 0, costo = 0, gast = 0, n = 0;
+  let venta = 0, costo = 0, gast = 0, n = 0, casheaPend = 0;
   for (const s of sales) if (inPeriod(s.at, period, now)) {
-    n++; venta += num(s.totalUsd); costo += num(s.costUsd);
+    n++; venta += num(s.totalUsd); costo += num(s.costUsd); casheaPend += casheaPendiente(s);
     for (const it of s.items || []) {
       const x = per[it.productId] || (per[it.productId] = { id: it.productId, name: it.name, qty: 0, venta: 0, ganancia: 0 });
       x.qty += num(it.qty); x.venta += num(it.qty) * num(it.usd); x.ganancia += num(it.qty) * (num(it.usd) - num(it.cost));
@@ -347,7 +400,62 @@ export function report({ products = [], sales = [], gastos = [] }, period, now =
   const topGan = [...list].sort((a, b) => b.ganancia - a.ganancia).slice(0, 5);
   const sold = new Set(list.map((x) => x.id));
   const sinMov = products.filter((p) => !sold.has(p.id) && num(p.stock) > 0).map((p) => ({ id: p.id, name: p.name, stock: num(p.stock), valor: r2(num(p.stock) * num(p.cost)) })).sort((a, b) => b.valor - a.valor);
-  return { n, ventaUsd: r2(venta), costoUsd: r2(costo), gananciaBruta: r2(venta - costo), gastosUsd: r2(gast), gananciaNeta: r2(venta - costo - gast), top, topGan, sinMov };
+  return { n, ventaUsd: r2(venta), costoUsd: r2(costo), gananciaBruta: r2(venta - costo), gastosUsd: r2(gast), gananciaNeta: r2(venta - costo - gast), casheaPendienteUsd: r2(casheaPend), top, topGan, sinMov };
+}
+/** 🏆 Ganancia por producto en un período: lo vendido y lo ya cobrado.
+ *  Lo pagado al momento de la venta cuenta cobrado; la parte fiada se cobra con los
+ *  abonos de cada cliente aplicados a sus ventas fiadas más viejas primero (todas,
+ *  sin importar el período). En una venta con varios productos, lo cobrado se reparte
+ *  en proporción a lo vendido de cada uno.
+ *  base/cutoff: totales de fiado/abonos anteriores a la ventana en vivo (settings.base).
+ *  Con eso no hace falta cargar todo el historial: lo fiado viejo que no está en
+ *  `sales` consume abonos primero y solo el resto llega a las ventas cargadas. */
+export function gananciaPorProducto({ sales = [], abonos = [], base = null, cutoff = Infinity } = {}, period = "todo", now = Date.now()) {
+  const pagadoPorCliente = {}, abonoViejoCargado = {}, fiadoViejoCargado = {};
+  for (const a of abonos) if (a.customerId) {
+    pagadoPorCliente[a.customerId] = (pagadoPorCliente[a.customerId] || 0) + num(a.usd);
+    if (num(a.at) < cutoff) abonoViejoCargado[a.customerId] = (abonoViejoCargado[a.customerId] || 0) + num(a.usd);
+  }
+  const cobradoVenta = {}, fiadasPorCliente = {};
+  for (const s of sales) {
+    const total = num(s.totalUsd), fiado = Math.max(0, Math.min(total, num(s.fiadoUsd)));
+    cobradoVenta[s.id] = Math.max(0, total - fiado - casheaPendiente(s)); // lo ya recibido: lo de Cashea pendiente cuenta como por cobrar
+    if (fiado > 0 && s.customerId) {
+      (fiadasPorCliente[s.customerId] ||= []).push(s);
+      if (num(s.at) < cutoff) fiadoViejoCargado[s.customerId] = (fiadoViejoCargado[s.customerId] || 0) + fiado;
+    }
+  }
+  for (const [cid, list] of Object.entries(fiadasPorCliente)) {
+    const b = base?.c?.[cid];
+    const fiadoSinCargar = b ? Math.max(0, num(b.f) - (fiadoViejoCargado[cid] || 0)) : 0;
+    const abonoSinCargar = b ? Math.max(0, num(b.p) - (abonoViejoCargado[cid] || 0)) : 0;
+    let resto = Math.max(0, abonoSinCargar + (pagadoPorCliente[cid] || 0) - fiadoSinCargar);
+    for (const s of [...list].sort((a, b) => num(a.at) - num(b.at) || String(a.id).localeCompare(String(b.id)))) {
+      const fiado = Math.max(0, Math.min(num(s.totalUsd), num(s.fiadoUsd)));
+      const abono = Math.max(0, Math.min(fiado, resto));
+      cobradoVenta[s.id] += abono; resto -= abono;
+    }
+  }
+  const porProd = {};
+  for (const s of sales) {
+    if (!inPeriod(s.at, period, now)) continue;
+    const total = num(s.totalUsd), cobrado = cobradoVenta[s.id] || 0;
+    for (const it of s.items || []) {
+      const vendido = num(it.qty) * num(it.usd), costo = num(it.qty) * num(it.cost), ganancia = vendido - costo;
+      const parte = total > 0 ? cobrado / total : 0;
+      const r = porProd[it.productId] ||= { id: it.productId, name: it.name || "Producto", unit: it.unit || "unidad",
+        unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
+      r.unidades += num(it.qty); r.vendido += vendido; r.costo += costo; r.ganancia += ganancia;
+      r.cobrado += vendido * parte; r.gananciaCobrada += ganancia * parte;
+    }
+  }
+  const finish = (r) => ({ ...r, unidades: r4(r.unidades), vendido: r2(r.vendido), costo: r2(r.costo), ganancia: r2(r.ganancia),
+    cobrado: r2(r.cobrado), gananciaCobrada: r2(r.gananciaCobrada), porCobrar: r2(r.vendido - r.cobrado),
+    margen: r.vendido > 0 ? (r.ganancia / r.vendido) * 100 : null });
+  const rows = Object.values(porProd).map(finish).sort((a, b) => b.ganancia - a.ganancia || b.vendido - a.vendido);
+  const t = { unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
+  for (const r of rows) for (const k of Object.keys(t)) t[k] += r[k];
+  return { rows, totals: finish(t) };
 }
 /** Valor del inventario (al costo y a precio de venta). */
 export function inventoryValue(products, tasa) {
