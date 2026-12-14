@@ -655,11 +655,13 @@ function stopAdmin() { if (S.adminUnsub) { try { S.adminUnsub(); } catch {} S.ad
 
 function renderWaiting() {
   const blocked = S.profile?.status === "bloqueado";
+  const waAviso = blocked ? "" : P.avisoAprobacionLink(S.pago?.whatsapp, APP_NAME, S.user.email);
   $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icon-192.png" alt=""><h1>Mi Bodega</h1></div>
     <div class="card center-msg"><div class="em">${blocked ? "🚫" : "⏳"}</div>
       <h2>${blocked ? "Tu acceso está bloqueado" : "Esperando aprobación"}</h2>
       <p class="note">${blocked ? "El administrador te quitó el acceso. Habla con él si crees que es un error." : `Hola ${esc(S.profile?.name || "")}, tu cuenta (<b>${esc(S.user.email)}</b>) ya está creada. Cuando el administrador te apruebe, esta pantalla se abrirá sola.`}</p>
       ${S.isAdmin ? `<button class="btn" data-act="tab" data-tab="admin">Abrir panel de admin</button><div class="gap"></div>` : ""}
+      ${waAviso ? `<a class="btn" href="${esc(waAviso)}" target="_blank" rel="noopener">💬 Avisar por WhatsApp para que me aprueben</a><div class="gap"></div>` : ""}
       <button class="btn sec" data-act="logout">Salir</button>
     </div>${installBtn()}<button class="btn sec share-open" data-share>📤 Compartir la app</button></div>`;
 }

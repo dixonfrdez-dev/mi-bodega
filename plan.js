@@ -47,6 +47,12 @@ export function waLink(phone, text) {
   return n ? `https://wa.me/${n}?text=${encodeURIComponent(text)}` : "";
 }
 
+// Aviso al admin cuando un usuario nuevo espera aprobación (pantalla de espera).
+// Sin WhatsApp en Ajustes de cobro devuelve "" y el botón no se muestra.
+export function avisoAprobacionLink(whatsapp, appName, email) {
+  return waLink(whatsapp, `Hola, me registré en ${appName} con el correo ${email} y estoy esperando aprobación. ¿Me puedes aprobar, por favor?`);
+}
+
 export const DEFAULT_PAGO = { price: 2, methods: "", whatsapp: "" };
 export function cleanPago(d) {
   const price = Number(d?.price);
