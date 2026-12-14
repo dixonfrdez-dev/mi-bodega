@@ -10,10 +10,10 @@ const PAGO_DOC = "pagoBodega";
 const APP_NAME = "Mi Bodega";
 const SDK = "https://www.gstatic.com/firebasejs/10.14.1";
 const XLSX_URL = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
-const COLS = ["products", "sales", "customers", "abonos", "purchases", "suppliers", "gastos", "cierres"];
+const COLS = ["products", "sales", "customers", "abonos", "purchases", "suppliers", "gastos", "cierres", "consumos"];
 // Colecciones que crecen todos los días: en vivo solo se escucha lo reciente (desde el inicio del mes/semana).
 // Lo viejo se carga una sola vez cuando hace falta (reporte «Todo», respaldo, días viejos, historial de un cliente).
-const GROW = ["sales", "abonos", "purchases", "gastos", "cierres"];
+const GROW = ["sales", "abonos", "purchases", "gastos", "cierres", "consumos"];
 
 const $app = document.getElementById("app");
 const $modal = document.getElementById("modal-root");
@@ -737,6 +737,23 @@ function salesList(sales, limit = 0, withDel = false) {
   }).join("")}</div>`;
 }
 
+// ---------- 🍽️ consumo / merma (historial) ----------
+const motivoLbl = (m) => C.MOTIVOS_CONSUMO[m] || "🍽️ Consumo";
+function consumoRows(list, limit = 0) {
+  const arr = [...list].sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, limit || undefined);
+  if (!arr.length) return `<div class="empty">Sin consumo/merma anotado en este período.</div>`;
+  return `<div class="list">${arr.map((m) => `<div class="row fiado"><div class="l"><div class="t">${motivoLbl(m.motivo)} · ${esc(m.productName || "Producto")}</div>
+    <div class="s">${whenFmt(m.at)} · ${qtyFmt(m.qty)}${unitSh(m.unit) ? " " + unitSh(m.unit) : ""}${m.nota ? " · " + esc(m.nota) : ""} <button class="del" data-act="borrar-consumo" data-id="${esc(m.id)}">borrar</button></div></div>
+    <div class="r"><div class="a red">−${usd(C.consumoCosto(m))}</div><div class="s">solo costo</div></div></div>`).join("")}</div>`;
+}
+/** En Productos: lo reciente (ventana en vivo). El historial completo por período está en Reportes. */
+function consumoCard() {
+  const list = hist("consumos");
+  if (!list.length) return "";
+  return `<div class="card" id="consumo-card"><h3>🍽️ Consumo / merma reciente</h3>${consumoRows(list, 10)}
+    ${list.length > 10 ? `<p class="note">Y ${list.length - 10} más recientes. Todo el historial, por período, está en Reportes.</p>` : `<p class="note">Borrar uno devuelve la mercancía al inventario y la ganancia vuelve a como estaba.</p>`}</div>`;
+}
+
 // ---------- PRODUCTOS ----------
 function viewProductos() {
   const cats = C.categories(S.data.products);
@@ -753,6 +770,8 @@ function viewProductos() {
     <button class="act alt" data-act="subir"><span class="ic">📈</span>Subir precios</button>
   </div>
   <button class="btn sec" data-act="pedido" id="pedido-btn" style="margin-bottom:12px">🛒 Lista de compras al proveedor</button>
+  <button class="btn sec" data-act="consumo" id="consumo-btn" style="margin-bottom:12px">🍽️ Consumo / merma</button>
+  ${consumoCard()}
   ${low.length ? `<div class="card warn"><h3>⚠️ Por agotarse (${low.length})</h3><div class="list">${low.map((p) => `<div class="row tap" data-act="producto" data-id="${esc(p.id)}"><div class="l"><div class="t">${esc(p.name)}</div><div class="s">Mínimo ${qtyFmt(p.minStock)}</div></div><div class="r"><div class="a red">${qtyFmt(p.stock)} ${unitSh(p.unit)}</div></div></div>`).join("")}</div><div class="gap"></div><button class="btn" data-act="pedido">🛒 Armar pedido al proveedor</button></div>` : ""}
   <div class="card">
     <input id="p-q" class="in" type="search" placeholder="🔎 Buscar producto" value="${esc(S.prodQ)}" autocomplete="off">
@@ -802,25 +821,26 @@ function gananciaProductoCard(src, gpNeed) {
   const margen = (m) => (m == null ? "" : ` · margen ${fmt(m, 1)} %`);
   const row = (r, bold = false) => `<div class="row" ${bold ? `style="border-top:2px solid var(--border)"` : ""}><div class="l"><div class="t">${bold ? `<b>${esc(r.name)}</b>` : esc(r.name)}</div>
       <div class="s">${qtyFmt(r.unidades)}${unitSh(r.unit) ? " " + unitSh(r.unit) : ""} vendidos · vendido ${usd(r.vendido)}${margen(r.margen)}</div>
+      ${r.consumidas > 0 ? `<div class="s">🍽️ ${qtyFmt(r.consumidas)}${unitSh(r.unit) ? " " + unitSh(r.unit) : ""} consumo/merma · costo −${usd(r.costoConsumo)}</div>` : ""}
       <div class="s">ganancia cobrada ${usd(r.gananciaCobrada)} · por cobrar ${usd(r.porCobrar)}</div></div>
       <div class="r"><div class="a ${r.ganancia >= 0 ? "green" : "red"}">${bold ? `<b>${signed(r.ganancia)}</b>` : signed(r.ganancia)}</div><div class="s">${S.tasa > 0 ? bs(r.ganancia * S.tasa) : ""}</div></div></div>`;
   return `<div class="card" id="gp-card"><h3>🏆 Ganancia por producto</h3>
     ${gpNeed ? `<p class="note">⏳ Sumando lo fiado de antes… (necesita internet)</p>` : ""}
     ${rows.length ? `<div class="list">${rows.map((r) => row(r)).join("")}${row({ ...t, name: "Total", unit: "unidad" }, true)}</div>`
-      : `<div class="empty">Sin ventas en este período.</div>`}
-    <p class="note">La ganancia vendida es lo que ganaste al vender; la cobrada es la parte que ya te pagaron. Lo fiado cuenta como cobrado cuando te abonan, empezando por lo más viejo. Lo de Cashea pendiente también cuenta como por cobrar hasta que lo marques recibido.</p></div>`;
+      : `<div class="empty">Sin ventas ni consumo/merma en este período.</div>`}
+    <p class="note">La ganancia vendida es lo que ganaste al vender; la cobrada es la parte que ya te pagaron. Lo fiado cuenta como cobrado cuando te abonan, empezando por lo más viejo. Lo de Cashea pendiente también cuenta como por cobrar hasta que lo marques recibido. El consumo/merma resta solo el costo de lo que salió sin venderse.</p></div>`;
 }
 function viewReportes() {
   const per = { hoy: "Hoy", semana: "Semana", mes: "Mes", todo: "Todo" };
-  const from = C.periodStart(S.period), RC = ["sales", "abonos", "gastos"];
+  const from = C.periodStart(S.period), RC = ["sales", "abonos", "gastos", "consumos"];
   // 🏆 lo cobrado se reparte desde lo fiado más viejo usando la base guardada
   // (settings.base), sin cargar todo el historial. Solo falta si la base aún no llega.
   const gpNeed = !baseReady() && !covered(0, ["sales", "abonos"]);
   const need = from < S.cutoff && !covered(from, RC);
   if (need) loadOld(from, RC).catch(() => {});
-  const src = { products: S.data.products, sales: hist("sales"), abonos: hist("abonos"), gastos: hist("gastos") };
+  const src = { products: S.data.products, sales: hist("sales"), abonos: hist("abonos"), gastos: hist("gastos"), consumos: hist("consumos") };
   const R = C.report(src, S.period);
-  const K = C.cierre({ sales: src.sales, abonos: src.abonos, gastos: src.gastos }, S.period);
+  const K = C.cierre({ sales: src.sales, abonos: src.abonos, gastos: src.gastos, consumos: src.consumos }, S.period);
   return `<div class="card hero">
     <div class="chips">${Object.entries(per).map(([k, l]) => `<button class="chip ${S.period === k ? "on" : ""}" data-act="period" data-p="${k}">${l}</button>`).join("")}</div>
     <div class="label">Ganancia neta · ${per[S.period]}</div>${need ? `<div class="sub">${S.oldLoading ? "⏳ Cargando ventas anteriores…" : "Sin internet: faltan días anteriores."}</div>` : ""}
@@ -832,12 +852,16 @@ function viewReportes() {
     <div class="stat"><div class="k">Costo de lo vendido</div><div class="v">${usd(R.costoUsd)}</div><div class="v2">${bsOnly(R.costoUsd)}</div></div>
     <div class="stat"><div class="k">Ganancia bruta</div><div class="v green">${usd(R.gananciaBruta)}</div><div class="v2">${bsOnly(R.gananciaBruta)}</div></div>
     <div class="stat"><div class="k">Gastos</div><div class="v red">${usd(R.gastosUsd)}</div><div class="v2">${bsOnly(R.gastosUsd)}</div></div>
+    ${R.consumoUsd > 0 ? `<div class="stat"><div class="k">🍽️ Consumo / merma (costo)</div><div class="v red">${usd(R.consumoUsd)}</div><div class="v2">${bsOnly(R.consumoUsd)}</div></div>` : ""}
     <div class="stat"><div class="k">Fiado dado</div><div class="v red">${usd(K.fiadoUsd)}</div><div class="v2">${bsOnly(K.fiadoUsd)}</div></div>
     <div class="stat"><div class="k">Abonos cobrados</div><div class="v green">${usd(K.abonosUsd)}</div><div class="v2">${bsOnly(K.abonosUsd)}</div></div>
     ${K.casheaPendienteUsd > 0 ? `<div class="stat"><div class="k">🛍️ Por cobrar a Cashea</div><div class="v red">${usd(K.casheaPendienteUsd)}</div><div class="v2">${bsOnly(K.casheaPendienteUsd)}</div></div>` : ""}
   </div>
   <div class="card"><h3>💳 Cobrado por método</h3>${methodRows(K.byMethod)}</div>
   ${gananciaProductoCard(src, gpNeed)}
+  <div class="card" id="consumo-hist"><div class="cart-h"><h3>🍽️ Consumo / merma · ${per[S.period]}</h3><button class="btn small sec" data-act="consumo">+ Anotar</button></div>
+    <p class="note">Lo que salió sin venderse. Solo se pierde el costo: no suma venta, no sale de la caja y no crea deuda. Borrar uno devuelve la mercancía al inventario.</p>
+    ${consumoRows(src.consumos.filter((m) => C.inPeriod(m.at, S.period)), 40)}</div>
   <div class="card"><h3>💤 Sin movimiento en este período</h3>${R.sinMov.length ? `<div class="list">${R.sinMov.slice(0, 15).map((x) => `<div class="row"><div class="l"><div class="t">${esc(x.name)}</div><div class="s">${qtyFmt(x.stock)} en stock</div></div><div class="r"><div class="a">${usd(x.valor)}</div><div class="s">parado</div></div></div>`).join("")}</div>${R.sinMov.length > 15 ? `<p class="note">y ${R.sinMov.length - 15} más.</p>` : ""}` : `<div class="empty">Todo se movió 👏</div>`}</div>
   <div class="card"><h3>🧾 Ventas</h3><p class="note">Toca una venta para verla o anularla.</p>${salesList(src.sales.filter((s) => C.inPeriod(s.at, S.period)), 40)}</div>`;
 }
@@ -1427,6 +1451,63 @@ function sheetGasto() {
   });
 }
 
+// ----- 🍽️ consumo / merma -----
+// Sale del inventario sin venderse: baja el stock y se pierde solo el costo guardado
+// del producto. No crea venta, fiado ni movimiento de caja.
+function sheetConsumo() {
+  const items = S.data.products.filter((x) => Number(x.stock) > 1e-9).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  if (!items.length) { toast("No tienes mercancía en inventario"); return; }
+  openSheet("🍽️ Consumo / merma", `<p class="note">Para lo que salió del inventario sin venderse: se lo comieron, se dañó, se venció o lo regalaste. Se descuenta solo el <b>costo</b>, no el precio de venta, y no suma venta ni deuda ni sale de la caja.</p>
+    <label class="f" for="cm-prod">Producto</label><select id="cm-prod" class="in">${items.map((x) => `<option value="${esc(x.id)}">${esc(x.name)} — quedan ${qtyFmt(x.stock)}${unitSh(x.unit) ? " " + unitSh(x.unit) : ""}</option>`).join("")}</select>
+    <div id="cm-stock" class="note" style="margin-top:4px"></div>
+    ${numField("cm-qty", "Cantidad", "Ej: 1", "1")}
+    <label class="f">Motivo</label>
+    <div class="chips2" id="cm-motivos">${Object.entries(C.MOTIVOS_CONSUMO).map(([k, l], i) => `<button type="button" class="chip2 ${i === 0 ? "on" : ""}" data-motivo="${k}">${l}</button>`).join("")}</div>
+    <label class="f" for="cm-nota">Nota (opcional)</label><input id="cm-nota" class="in" maxlength="80" placeholder="Ej: se venció / se lo comieron">
+    <div class="preview" id="cm-prev"></div>
+    <div class="err" id="cm-err"></div><button class="btn" id="cm-ok">Guardar consumo</button>
+    <div class="gap"></div><button class="btn sec" id="cm-close">✖️ Cerrar</button>`);
+  let motivo = "consumo";
+  document.querySelectorAll("#cm-motivos [data-motivo]").forEach((b) => (b.onclick = () => {
+    motivo = b.dataset.motivo;
+    document.querySelectorAll("#cm-motivos [data-motivo]").forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  const prev = () => {
+    const x = prodById(val("cm-prod")); if (!x) return;
+    const u = unitSh(x.unit) ? " " + unitSh(x.unit) : "", costo = Number(x.cost) || 0;
+    document.getElementById("cm-stock").textContent = `Quedan ${qtyFmt(x.stock)}${u} · costo ${usd(costo)}${u ? "/" + unitSh(x.unit) : " c/u"}`;
+    const q = parseNum(val("cm-qty"));
+    document.getElementById("cm-prev").innerHTML = q > 0
+      ? `Salen <b>${qtyFmt(q)}${u} ${esc(x.name)}</b> del inventario.<br>Se descuenta el costo: <b class="red">−${usd(q * costo)}</b>${S.tasa > 0 ? ` · −${bs(q * costo * S.tasa)}` : ""}<br>Te quedarán: <b>${qtyFmt(Math.max(0, Number(x.stock) - q))}${u}</b>${q > Number(x.stock) + 1e-9 ? `<br><span class="red">Ojo: solo te quedan ${qtyFmt(x.stock)}${u}.</span>` : ""}`
+      : "Escribe la cantidad para ver la cuenta.";
+  };
+  document.getElementById("ov").addEventListener("input", prev);
+  document.getElementById("cm-prod").addEventListener("change", prev);
+  prev();
+  on("cm-close", closeSheet);
+  on("cm-ok", () => {
+    if (readOnly()) return sheetPago();
+    const err = document.getElementById("cm-err"); err.textContent = "";
+    let doc;
+    try { doc = C.buildConsumo({ product: prodById(val("cm-prod")), qty: parseNum(val("cm-qty")), motivo, nota: val("cm-nota"), tasa: S.tasa }); }
+    catch (e) { err.textContent = e.message; return; }
+    const { F } = S.fb, b = F.writeBatch(S.fb.db);
+    b.set(F.doc(userCol("consumos")), doc);
+    b.update(userDoc("products", doc.productId), { stock: F.increment(-doc.qty), updatedAt: Date.now() });
+    fire(b.commit(), `🍽️ Consumo guardado: −${usd(doc.costoUsd)} de costo`);
+    closeSheet();
+  });
+}
+function borrarConsumo(id) {
+  const m = hist("consumos").find((x) => x.id === id); if (!m) return;
+  if (!confirm(`¿Borrar este ${motivoLbl(m.motivo).replace(/^\S+ /, "").toLowerCase()} de ${qtyFmt(m.qty)} ${m.productName || ""}? La mercancía vuelve al inventario y la ganancia se restaura.`)) return;
+  const { F } = S.fb, b = F.writeBatch(S.fb.db);
+  b.delete(userDoc("consumos", id));
+  if (prodById(m.productId)) b.update(userDoc("products", m.productId), { stock: F.increment(Number(m.qty) || 0), updatedAt: Date.now() });
+  dropOld("consumos", id);
+  fire(b.commit(), "Consumo borrado: inventario restaurado");
+}
+
 // ----- cierre de caja -----
 function sheetCierre() {
   const today = C.dayKey(Date.now());
@@ -1443,9 +1524,9 @@ function sheetCierre() {
   const draw = () => {
     day = val("k-day") || today;
     const fondo = { usd: parseNum(val("k-fu")) || 0, bs: parseNum(val("k-fb"), { thousandsDot: true }) || 0 };
-    const KC = ["sales", "abonos", "gastos", "cierres"];
+    const KC = ["sales", "abonos", "gastos", "cierres", "consumos"];
     if (C.keyMs(day) < S.cutoff && !covered(C.keyMs(day), KC)) loadOld(C.keyMs(day), KC).then(() => { if (document.getElementById("k-day")) draw(); }).catch(() => {});
-    K = C.cierre({ sales: hist("sales"), abonos: hist("abonos"), gastos: hist("gastos") }, day, { fondo });
+    K = C.cierre({ sales: hist("sales"), abonos: hist("abonos"), gastos: hist("gastos"), consumos: hist("consumos") }, day, { fondo });
     const cu = val("k-cu").trim(), cb = val("k-cb").trim();
     contado = cu || cb ? { usd: parseNum(cu) || 0, bs: parseNum(cb, { thousandsDot: true }) || 0 } : null;
     const prev = hist("cierres").find((c) => c.day === day);
@@ -1455,6 +1536,7 @@ function sheetCierre() {
       <div class="kv"><span>Costo de lo vendido</span><b>${usd(K.costoUsd)}</b></div>
       <div class="kv"><span>Ganancia bruta</span><b class="green">${usd(K.gananciaBruta)}</b></div>
       <div class="kv"><span>Gastos</span><b class="red">−${usd(K.gastosUsd)}</b></div>
+      ${K.consumoUsd > 0 ? `<div class="kv"><span>🍽️ Consumo / merma (solo costo, no salió de caja)</span><b class="red">−${usd(K.consumoUsd)}</b></div>` : ""}
       <div class="kv"><span>📒 Fiado dado</span><b>${usd(K.fiadoUsd)}</b></div>
       <div class="kv"><span>💵 Abonos cobrados</span><b>${usd(K.abonosUsd)}</b></div>
       ${K.casheaPendienteUsd > 0 ? `<div class="kv"><span>🛍️ Por cobrar a Cashea</span><b class="red">${usd(K.casheaPendienteUsd)}</b></div><p class="note">Lo de Cashea pendiente no está en el efectivo esperado: llega después a tu cuenta.</p>` : ""}
@@ -1485,7 +1567,7 @@ function sheetCierre() {
     if (readOnly()) return sheetPago();
     const { F } = S.fb, fondo = { usd: parseNum(val("k-fu")) || 0, bs: parseNum(val("k-fb"), { thousandsDot: true }) || 0 };
     const d = contado ? C.diferencia(K.esperado, contado) : null;
-    fire(F.setDoc(userDoc("cierres", day), { day, at: Date.now(), nSales: K.nSales, ventaUsd: K.ventaUsd, costoUsd: K.costoUsd, gastosUsd: K.gastosUsd, gananciaNeta: K.gananciaNeta, fiadoUsd: K.fiadoUsd, abonosUsd: K.abonosUsd, casheaPendienteUsd: K.casheaPendienteUsd, fondo, esperado: K.esperado, contado, diferencia: d, tasa: S.tasa || null }));
+    fire(F.setDoc(userDoc("cierres", day), { day, at: Date.now(), nSales: K.nSales, ventaUsd: K.ventaUsd, costoUsd: K.costoUsd, gastosUsd: K.gastosUsd, gananciaNeta: K.gananciaNeta, fiadoUsd: K.fiadoUsd, abonosUsd: K.abonosUsd, casheaPendienteUsd: K.casheaPendienteUsd, consumoUsd: K.consumoUsd, fondo, esperado: K.esperado, contado, diferencia: d, tasa: S.tasa || null }));
     fire(F.setDoc(settingsRef(), { fondo }, { merge: true }), "Cierre guardado ✅"); closeSheet();
   });
 }
@@ -1502,6 +1584,7 @@ function cierreCanvas(K, day, contado) {
   const ms = Object.entries(K.byMethod).filter(([, m]) => Math.abs(m.amount) > 0.004);
   if (ms.length) ms.forEach(([k, m]) => rows.push({ t: `${METHODS[k]?.label || k}:  ${inCur(m.amount, curOf(k))}`, f: f(600, 36), c: "#dcfce7", h: 54 }));
   else rows.push({ t: "Nada cobrado", f: f(500, 34), c: "#bbf7d0", h: 54 });
+  if (K.consumoUsd > 0) rows.push({ t: `🍽️ Consumo/merma −${usd(K.consumoUsd)} (solo costo)`, f: f(600, 34), c: "#fecaca", h: 60, sep: true });
   if (K.fiadoUsd > 0 || K.abonosUsd > 0) rows.push({ t: `📒 Fiado ${usd(K.fiadoUsd)}  ·  Abonos ${usd(K.abonosUsd)}`, f: f(600, 34), c: "#fde68a", h: 60, sep: true });
   if (K.casheaPendienteUsd > 0) rows.push({ t: `🛍️ Por cobrar a Cashea ${usd(K.casheaPendienteUsd)}`, f: f(600, 34), c: "#fde68a", h: 60, sep: true });
   rows.push({ t: "💵 Efectivo esperado", f: f(700, 40), c: "#ffffff", h: 66, sep: true });
@@ -1638,8 +1721,9 @@ export function excelSheets(data, tasa = 0) {
     Fiado: Object.values(C.debts(data.customers, data.sales, data.abonos)).map((x) => ({ Cliente: x.name, Teléfono: x.phone, "Fiado $": x.fiado, "Abonado $": x.paid, "Debe $": x.balance })),
     Abonos: data.abonos.map((a) => ({ Fecha: d(a.at), Cliente: a.customerName, Método: METHODS[a.method]?.label || a.method, Monto: a.amount, Moneda: a.cur, "En $": C.r2(a.usd) })),
     Compras: data.purchases.map((c) => ({ Fecha: d(c.at), Proveedor: c.supplierName || "", Productos: (c.items || []).map((i) => `${i.qty} ${i.name} a $${i.cost}`).join(", "), "Total $": c.totalUsd })),
+    "Consumo y merma": (data.consumos || []).map((m) => ({ Fecha: d(m.at), Producto: m.productName || "", Cantidad: m.qty, Unidad: m.unit || "unidad", Motivo: C.MOTIVOS_CONSUMO[m.motivo] || m.motivo || "", Nota: m.nota || "", "Costo c/u $": m.unitCost ?? "", "Costo perdido $": C.r2(C.consumoCosto(m)) })),
     Gastos: data.gastos.map((g) => ({ Fecha: d(g.at), Concepto: g.concept, Método: METHODS[g.method]?.label || g.method, Monto: g.amount, Moneda: g.cur, "En $": C.r2(g.usd) })),
-    Cierres: data.cierres.map((k) => ({ Día: k.day, Ventas: k.nSales, "Vendido $": k.ventaUsd, "Ganancia neta $": k.gananciaNeta, "Esperado $": k.esperado?.usd, "Esperado Bs": k.esperado?.bs, "Contado $": k.contado?.usd ?? "", "Contado Bs": k.contado?.bs ?? "", "Diferencia $": k.diferencia?.usd ?? "", "Diferencia Bs": k.diferencia?.bs ?? "", "Por cobrar a Cashea $": k.casheaPendienteUsd ?? "" })),
+    Cierres: data.cierres.map((k) => ({ Día: k.day, Ventas: k.nSales, "Vendido $": k.ventaUsd, "Ganancia neta $": k.gananciaNeta, "Esperado $": k.esperado?.usd, "Esperado Bs": k.esperado?.bs, "Contado $": k.contado?.usd ?? "", "Contado Bs": k.contado?.bs ?? "", "Diferencia $": k.diferencia?.usd ?? "", "Diferencia Bs": k.diferencia?.bs ?? "", "Por cobrar a Cashea $": k.casheaPendienteUsd ?? "", "Consumo/merma $": k.consumoUsd ?? "" })),
   };
 }
 async function exportXlsx() {
@@ -1794,7 +1878,7 @@ function sheetEstadoCuenta({ id, app, accent, negocio, cliente, phone, load, mov
 }
 
 // ---------- eventos ----------
-const WRITE_ACTS = new Set(["add", "cobrar", "suelto", "producto-nuevo", "producto", "compra", "subir", "gasto", "cliente-nuevo", "save-neg", "borrar-gasto", "import-json", "proveedores", "tasa", "scan-caja"]);
+const WRITE_ACTS = new Set(["add", "cobrar", "suelto", "producto-nuevo", "producto", "compra", "subir", "gasto", "consumo", "borrar-consumo", "cliente-nuevo", "save-neg", "borrar-gasto", "import-json", "proveedores", "tasa", "scan-caja"]);
 document.addEventListener("click", async (ev) => {
   if (!ev.target.closest) return;
   const cm = ev.target.closest("[data-comma]");
@@ -1833,6 +1917,8 @@ document.addEventListener("click", async (ev) => {
   else if (a === "compra") sheetCompra();
   else if (a === "proveedores") sheetProveedores();
   else if (a === "gasto") sheetGasto();
+  else if (a === "consumo") sheetConsumo();
+  else if (a === "borrar-consumo") borrarConsumo(id);
   else if (a === "borrar-gasto") { if (confirm("¿Borrar este gasto?")) fire(S.fb.F.deleteDoc(userDoc("gastos", id)), "Gasto borrado"); }
   else if (a === "cliente-nuevo") sheetClienteNuevo();
   else if (a === "cliente") sheetCliente(id);

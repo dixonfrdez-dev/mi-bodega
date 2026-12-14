@@ -310,15 +310,37 @@ export function buildGasto({ concept, method, amount, tasa, at = Date.now() }) {
   return { at, concept: String(concept).trim(), method, cur: curOf(method), amount: r2(amount), usd: r4(usd), tasa: tasa || null };
 }
 
+// ---------- 🍽️ consumo / merma ----------
+// Sale del inventario sin venderse (se lo comieron, se dañó, se regaló, se venció).
+// En Mi Bodega el costo del producto es el guardado en su ficha (el de la última
+// reposición): ese costo se copia en el documento (unitCost/costoUsd) al anotarlo,
+// así una reposición posterior no cambia la pérdida ya registrada.
+// Se pierde solo ese costo: no es venta, no entra a caja/cierre como dinero,
+// no crea fiado ni deuda. Resta una sola vez de la ganancia neta (reporte y
+// cierre) y de la ganancia vendida/cobrada por producto.
+export const MOTIVOS_CONSUMO = { consumo: "🍽️ Consumo", merma: "📉 Merma", regalo: "🎁 Regalo", danado: "💥 Dañado" };
+/** Costo perdido de un consumo guardado (acepta documentos sin costoUsd). */
+export const consumoCosto = (x) => (Number.isFinite(Number(x?.costoUsd)) && x?.costoUsd != null ? num(x.costoUsd) : num(x?.qty) * num(x?.unitCost));
+export function buildConsumo({ product, qty, motivo = "consumo", nota = "", tasa = 0, at = Date.now() } = {}) {
+  if (!product || !product.id) throw new Error("Escoge el producto.");
+  const q = num(qty), stock = num(product.stock);
+  if (!(q > 0)) throw new Error("Escribe la cantidad.");
+  if (q > stock + 1e-9) throw new Error(`Solo te quedan ${qtyTxt(stock)}${product.unit === "kg" ? " kg" : ""} de ${product.name || "ese producto"}.`);
+  const unitCost = r4(Math.max(0, num(product.cost)));
+  return { at, productId: product.id, productName: product.name || "Producto", unit: product.unit || "unidad",
+    qty: r4(q), motivo: MOTIVOS_CONSUMO[motivo] ? motivo : "consumo",
+    nota: String(nota || "").trim().slice(0, 80), unitCost, costoUsd: r4(q * unitCost), tasa: tasa || null };
+}
+
 // ---------- cierre de caja ----------
 /**
  * Totales de un día (o período): por método, ganancia, fiado, abonos, gastos y efectivo esperado.
  * fondo: { usd, bs } con que arrancó la caja.
  */
-export function cierre({ sales = [], abonos = [], gastos = [] }, period, { now = Date.now(), fondo = { usd: 0, bs: 0 } } = {}) {
+export function cierre({ sales = [], abonos = [], gastos = [], consumos = [] }, period, { now = Date.now(), fondo = { usd: 0, bs: 0 } } = {}) {
   const byMethod = {};
   for (const k of METHOD_KEYS) byMethod[k] = { amount: 0, usd: 0, n: 0 };
-  let venta = 0, venBs = 0, costo = 0, nSales = 0, fiado = 0, abonosUsd = 0, gastosUsd = 0, items = 0;
+  let venta = 0, venBs = 0, costo = 0, nSales = 0, fiado = 0, abonosUsd = 0, gastosUsd = 0, consumoUsd = 0, nConsumos = 0, items = 0;
   let casheaPend = 0, casheaIni = 0, casheaRec = 0;
   const cash = { USD: num(fondo.usd), VES: num(fondo.bs) };
   const abByMethod = {}, gaByMethod = {};
@@ -355,11 +377,14 @@ export function cierre({ sales = [], abonos = [], gastos = [] }, period, { now =
     m.amount += num(g.amount); m.usd += num(g.usd); m.n++;
     if (METHODS[g.method]?.cash) cash[curOf(g.method)] -= num(g.amount);
   }
+  // 🍽️ consumo/merma: solo baja la ganancia neta por el costo; no toca el efectivo esperado
+  for (const m of consumos) if (inPeriod(m.at, period, now)) { consumoUsd += consumoCosto(m); nConsumos++; }
   for (const o of [byMethod, abByMethod, gaByMethod]) for (const m of Object.values(o)) { m.amount = r2(m.amount); m.usd = r2(m.usd); }
   const bruta = venta - costo;
   return {
     period, nSales, items: r4(items), ventaUsd: r2(venta), ventaBs: r2(venBs), costoUsd: r2(costo),
-    gananciaBruta: r2(bruta), gastosUsd: r2(gastosUsd), gananciaNeta: r2(bruta - gastosUsd),
+    gananciaBruta: r2(bruta), gastosUsd: r2(gastosUsd), consumoUsd: r2(consumoUsd), nConsumos,
+    gananciaNeta: r2(bruta - gastosUsd - consumoUsd),
     fiadoUsd: r2(fiado), abonosUsd: r2(abonosUsd), byMethod, abByMethod, gaByMethod,
     casheaPendienteUsd: r2(casheaPend), casheaInicialUsd: r2(casheaIni), casheaRecibidoUsd: r2(casheaRec),
     esperado: { usd: r2(cash.USD), bs: r2(cash.VES) },
@@ -373,7 +398,7 @@ export function textoCierre(C, { negocio = "Mi Bodega", dia = "", tasa = 0, cont
   const $ = (n) => "$" + r2(n).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const B = (n) => "Bs " + r2(n).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const lines = [`🏪 ${negocio} · Cierre de caja ${dia}`, `Ventas: ${C.nSales} · ${$(C.ventaUsd)}${tasa > 0 ? ` (${B(C.ventaUsd * tasa)})` : ""}`,
-    `Ganancia: ${$(C.gananciaBruta)} − gastos ${$(C.gastosUsd)} = ${$(C.gananciaNeta)}`];
+    `Ganancia: ${$(C.gananciaBruta)} − gastos ${$(C.gastosUsd)}${C.consumoUsd > 0 ? ` − consumo/merma ${$(C.consumoUsd)}` : ""} = ${$(C.gananciaNeta)}`];
   for (const [k, m] of Object.entries(C.byMethod)) if (Math.abs(m.amount) > EPS) lines.push(`${METHODS[k]?.label || k}: ${curOf(k) === "USD" ? $(m.amount) : B(m.amount)}`);
   if (C.fiadoUsd > 0) lines.push(`Fiado: ${$(C.fiadoUsd)}`);
   if (C.casheaPendienteUsd > 0) lines.push(`🛍️ Por cobrar a Cashea: ${$(C.casheaPendienteUsd)} (no está en el efectivo)`);
@@ -384,23 +409,29 @@ export function textoCierre(C, { negocio = "Mi Bodega", dia = "", tasa = 0, cont
 }
 
 // ---------- reportes ----------
-export function report({ products = [], sales = [], gastos = [] }, period, now = Date.now()) {
+export function report({ products = [], sales = [], gastos = [], consumos = [] }, period, now = Date.now()) {
   const per = {};
-  let venta = 0, costo = 0, gast = 0, n = 0, casheaPend = 0;
+  let venta = 0, costo = 0, gast = 0, consumoUsd = 0, n = 0, casheaPend = 0;
   for (const s of sales) if (inPeriod(s.at, period, now)) {
     n++; venta += num(s.totalUsd); costo += num(s.costUsd); casheaPend += casheaPendiente(s);
     for (const it of s.items || []) {
-      const x = per[it.productId] || (per[it.productId] = { id: it.productId, name: it.name, qty: 0, venta: 0, ganancia: 0 });
+      const x = per[it.productId] || (per[it.productId] = { id: it.productId, name: it.name, qty: 0, venta: 0, ganancia: 0, consumidas: 0, costoConsumo: 0 });
       x.qty += num(it.qty); x.venta += num(it.qty) * num(it.usd); x.ganancia += num(it.qty) * (num(it.usd) - num(it.cost));
     }
   }
   for (const g of gastos) if (inPeriod(g.at, period, now)) gast += num(g.usd);
-  const list = Object.values(per).map((x) => ({ ...x, qty: r4(x.qty), venta: r2(x.venta), ganancia: r2(x.ganancia) }));
-  const top = [...list].sort((a, b) => b.venta - a.venta).slice(0, 10);
+  // 🍽️ consumo/merma: la ganancia del producto baja solo por el costo perdido
+  for (const m of consumos) if (inPeriod(m.at, period, now)) {
+    const c = consumoCosto(m); consumoUsd += c;
+    const x = per[m.productId] || (per[m.productId] = { id: m.productId, name: m.productName || "Producto", qty: 0, venta: 0, ganancia: 0, consumidas: 0, costoConsumo: 0 });
+    x.consumidas += num(m.qty); x.costoConsumo += c; x.ganancia -= c;
+  }
+  const list = Object.values(per).map((x) => ({ ...x, qty: r4(x.qty), venta: r2(x.venta), ganancia: r2(x.ganancia), consumidas: r4(x.consumidas), costoConsumo: r2(x.costoConsumo) }));
+  const top = [...list].filter((x) => x.venta > 0).sort((a, b) => b.venta - a.venta).slice(0, 10);
   const topGan = [...list].sort((a, b) => b.ganancia - a.ganancia).slice(0, 5);
   const sold = new Set(list.map((x) => x.id));
   const sinMov = products.filter((p) => !sold.has(p.id) && num(p.stock) > 0).map((p) => ({ id: p.id, name: p.name, stock: num(p.stock), valor: r2(num(p.stock) * num(p.cost)) })).sort((a, b) => b.valor - a.valor);
-  return { n, ventaUsd: r2(venta), costoUsd: r2(costo), gananciaBruta: r2(venta - costo), gastosUsd: r2(gast), gananciaNeta: r2(venta - costo - gast), casheaPendienteUsd: r2(casheaPend), top, topGan, sinMov };
+  return { n, ventaUsd: r2(venta), costoUsd: r2(costo), gananciaBruta: r2(venta - costo), gastosUsd: r2(gast), consumoUsd: r2(consumoUsd), gananciaNeta: r2(venta - costo - gast - consumoUsd), casheaPendienteUsd: r2(casheaPend), top, topGan, sinMov };
 }
 /** 🏆 Ganancia por producto en un período: lo vendido y lo ya cobrado.
  *  Lo pagado al momento de la venta cuenta cobrado; la parte fiada se cobra con los
@@ -410,7 +441,7 @@ export function report({ products = [], sales = [], gastos = [] }, period, now =
  *  base/cutoff: totales de fiado/abonos anteriores a la ventana en vivo (settings.base).
  *  Con eso no hace falta cargar todo el historial: lo fiado viejo que no está en
  *  `sales` consume abonos primero y solo el resto llega a las ventas cargadas. */
-export function gananciaPorProducto({ sales = [], abonos = [], base = null, cutoff = Infinity } = {}, period = "todo", now = Date.now()) {
+export function gananciaPorProducto({ sales = [], abonos = [], consumos = [], base = null, cutoff = Infinity } = {}, period = "todo", now = Date.now()) {
   const pagadoPorCliente = {}, abonoViejoCargado = {}, fiadoViejoCargado = {};
   for (const a of abonos) if (a.customerId) {
     pagadoPorCliente[a.customerId] = (pagadoPorCliente[a.customerId] || 0) + num(a.usd);
@@ -444,16 +475,26 @@ export function gananciaPorProducto({ sales = [], abonos = [], base = null, cuto
       const vendido = num(it.qty) * num(it.usd), costo = num(it.qty) * num(it.cost), ganancia = vendido - costo;
       const parte = total > 0 ? cobrado / total : 0;
       const r = porProd[it.productId] ||= { id: it.productId, name: it.name || "Producto", unit: it.unit || "unidad",
-        unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
+        unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0, consumidas: 0, costoConsumo: 0 };
       r.unidades += num(it.qty); r.vendido += vendido; r.costo += costo; r.ganancia += ganancia;
       r.cobrado += vendido * parte; r.gananciaCobrada += ganancia * parte;
     }
   }
+  // 🍽️ consumo/merma del período: baja la ganancia vendida y la cobrada solo por el
+  // costo (la pérdida ya pasó); lo vendido, lo cobrado y lo por cobrar no cambian.
+  for (const m of consumos) {
+    if (!inPeriod(m.at, period, now)) continue;
+    const c = consumoCosto(m);
+    const r = porProd[m.productId] ||= { id: m.productId, name: m.productName || "Producto", unit: m.unit || "unidad",
+      unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0, consumidas: 0, costoConsumo: 0 };
+    r.consumidas += num(m.qty); r.costoConsumo += c; r.ganancia -= c; r.gananciaCobrada -= c;
+  }
   const finish = (r) => ({ ...r, unidades: r4(r.unidades), vendido: r2(r.vendido), costo: r2(r.costo), ganancia: r2(r.ganancia),
+    consumidas: r4(r.consumidas || 0), costoConsumo: r2(r.costoConsumo || 0),
     cobrado: r2(r.cobrado), gananciaCobrada: r2(r.gananciaCobrada), porCobrar: r2(r.vendido - r.cobrado),
     margen: r.vendido > 0 ? (r.ganancia / r.vendido) * 100 : null });
   const rows = Object.values(porProd).map(finish).sort((a, b) => b.ganancia - a.ganancia || b.vendido - a.vendido);
-  const t = { unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0 };
+  const t = { unidades: 0, vendido: 0, costo: 0, ganancia: 0, cobrado: 0, gananciaCobrada: 0, consumidas: 0, costoConsumo: 0 };
   for (const r of rows) for (const k of Object.keys(t)) t[k] += r[k];
   return { rows, totals: finish(t) };
 }
