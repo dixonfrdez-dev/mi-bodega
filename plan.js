@@ -33,6 +33,25 @@ export function planState(p, now = Date.now(), owner = false) {
 export const extendPaid = (currentPaidMs, months, now = Date.now()) => Math.max(now, currentPaidMs || 0) + months * 30 * DAY;
 export const newTrialEnd = (now = Date.now()) => now + TRIAL_DAYS * DAY;
 
+// −1 mes: baja 30 días de lo pagado (para corregir si se puso un mes de más).
+// Sin paidUntil devuelve null: no hay mes pagado que bajar.
+export const subtractMonth = (currentPaidMs) => (currentPaidMs ? currentPaidMs - 30 * DAY : null);
+// Fecha exacta «YYYY-MM-DD» → fin de ese día hora de Caracas (UTC−4, sin horario de verano).
+export function exactDateEndMs(str) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(str || "").trim());
+  if (!m) return null;
+  const y = +m[1], mo = +m[2], d = +m[3];
+  const base = Date.UTC(y, mo - 1, d);
+  const chk = new Date(base);
+  if (chk.getUTCFullYear() !== y || chk.getUTCMonth() !== mo - 1 || chk.getUTCDate() !== d) return null;
+  return base + DAY + 4 * 3600e3 - 1; // 23:59:59.999 en Caracas
+}
+// ms → «YYYY-MM-DD» en Caracas, para precargar el input de fecha.
+export function dateInputValue(ms) {
+  const d = new Date(ms - 4 * 3600e3), p = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
+}
+
 // Número venezolano → formato wa.me (0414… → 58414…)
 export function waNumber(raw) {
   let d = String(raw || "").replace(/\D/g, "");

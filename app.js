@@ -10,7 +10,8 @@ const PAGO_DOC = "pagoBodega";
 const APP_NAME = "Mi Bodega";
 const SDK = "https://www.gstatic.com/firebasejs/10.14.1";
 const XLSX_URL = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
-const COLS = ["products", "sales", "customers", "abonos", "purchases", "suppliers", "gastos", "cierres", "consumos"];
+const COLS = ["products", "sales", "customers", "abonos", "purchases", "suppliers", "gastos", "cierres", "consumos", "capital"];
+// 💰 capital: pocos documentos, se escucha todo el historial (no va en GROW ni se pliega en la base).
 // Colecciones que crecen todos los días: en vivo solo se escucha lo reciente (desde el inicio del mes/semana).
 // Lo viejo se carga una sola vez cuando hace falta (reporte «Todo», respaldo, días viejos, historial de un cliente).
 const GROW = ["sales", "abonos", "purchases", "gastos", "cierres", "consumos"];
@@ -541,7 +542,7 @@ function pricePill(x) {
 function planBtns(x) {
   if ((x.email || "").toLowerCase() === OWNER_EMAIL || (x.status || "pendiente") !== "aprobado") return "";
   const id = esc(x.id);
-  return `<button class="btn green-b small" data-act="plan" data-id="${id}" data-m="1">+1 mes</button><button class="btn green-b small" data-act="plan" data-id="${id}" data-m="3">+3 meses</button><button class="btn red-b small" data-act="plan" data-id="${id}" data-m="0">Quitar</button><button class="btn sec small" data-act="plan" data-id="${id}" data-m="-1">${x.free === true ? "Quitar gratis" : "💝 Gratis siempre"}</button>${x.free === true ? "" : `<button class="btn sec small" data-act="precio" data-id="${id}">💲 Precio especial</button>`}`;
+  return `<button class="btn green-b small" data-act="plan" data-id="${id}" data-m="1">+1 mes</button><button class="btn green-b small" data-act="plan" data-id="${id}" data-m="3">+3 meses</button><button class="btn sec small" data-act="plan-menos" data-id="${id}">−1 mes</button><button class="btn sec small" data-act="plan-fecha" data-id="${id}">📅 Fecha exacta</button><button class="btn red-b small" data-act="plan" data-id="${id}" data-m="0">Quitar</button><button class="btn sec small" data-act="plan" data-id="${id}" data-m="-1">${x.free === true ? "Quitar gratis" : "💝 Gratis siempre"}</button>${x.free === true ? "" : `<button class="btn sec small" data-act="precio" data-id="${id}">💲 Precio especial</button>`}`;
 }
 function cobroCard() {
   const pg = S.pago || P.cleanPago(null);
@@ -609,6 +610,46 @@ async function changePlan(id, months) {
   }
   try { await F.updateDoc(ref, { ...upd, planChangedAt: F.serverTimestamp() }); toast(months > 0 ? `+${months} mes${months > 1 ? "es" : ""} ✅` : "Acceso quitado"); }
   catch (e) { toast("No se pudo: " + (e.code || e.message)); }
+}
+
+// −1 mes: corregir si se puso un mes de más (baja 30 días de paidUntil).
+async function menosMes(id) {
+  const x = S.adminUsers.find((u) => u.id === id); if (!x) return;
+  const cur = P.tsMs(x.paidUntil);
+  if (!cur) { toast("No tiene mes pagado que bajar (está en prueba o gratis)"); return; }
+  const nuevo = P.subtractMonth(cur), now = Date.now();
+  const quien = x.name || x.email || "";
+  const msg = nuevo <= now
+    ? `¿Bajarle un mes a ${quien}? Quedaría vencido el ${dayOnly(nuevo)} y no podría anotar. ¿Seguro?`
+    : `¿Bajarle un mes a ${quien}? Vencería el ${dayOnly(nuevo)} (antes ${dayOnly(cur)}).`;
+  if (!confirm(msg)) return;
+  const { F } = S.fb;
+  try { await F.updateDoc(F.doc(S.fb.db, ROOT, id), { paidUntil: F.Timestamp.fromMillis(nuevo), planChangedAt: F.serverTimestamp() }); toast(`−1 mes ✅ Vence el ${dayOnly(nuevo)}${x.free === true ? " (sigue 💝 Gratis siempre)" : ""}`); }
+  catch (e) { toast("No se pudo: " + (e.code || e.message)); }
+}
+// 📅 Fecha exacta: poner el vencimiento en la fecha que pagó, fin del día en Caracas.
+function sheetFechaExacta(id) {
+  const x = S.adminUsers.find((u) => u.id === id); if (!x) return;
+  const cur = P.tsMs(x.paidUntil), st = P.planState(x, Date.now(), false);
+  const actual = x.free === true ? "💝 Gratis siempre (esta fecha no le afecta mientras siga gratis)"
+    : st.kind === "paid" ? `Pagado hasta el <b>${esc(dayOnly(st.until))}</b>`
+    : st.kind === "trial" ? `En prueba gratis hasta el <b>${esc(dayOnly(st.until))}</b>`
+    : "Vencido";
+  openSheet("📅 Fecha exacta de vencimiento", `<p class="note">Para <b>${esc(x.name || x.email || "")}</b>. Ahora: ${actual}.</p>
+    <label class="f" for="pf-fecha">Vence el día</label><input id="pf-fecha" class="in" type="date" value="${P.dateInputValue(cur && cur > Date.now() ? cur : Date.now() + 30 * P.DAY)}">
+    <p class="note">Queda pagado hasta el final de ese día (hora de Venezuela). Sirve si pagó por una fecha o unos meses exactos.</p>
+    <div class="err" id="pf-err"></div>
+    <button class="btn" id="pf-save">Guardar fecha</button>
+    <button class="btn sec" data-close>Cancelar</button>`);
+  document.getElementById("pf-save").onclick = async () => {
+    const err = document.getElementById("pf-err");
+    const ms = P.exactDateEndMs(val("pf-fecha"));
+    if (ms == null) { err.textContent = "Escoge una fecha válida."; return; }
+    if (ms <= Date.now() && !confirm(`Esa fecha ya pasó: quedaría vencido el ${dayOnly(ms)}. ¿Seguro?`)) return;
+    const { F } = S.fb;
+    try { await F.updateDoc(F.doc(S.fb.db, ROOT, id), { paidUntil: F.Timestamp.fromMillis(ms), planChangedAt: F.serverTimestamp() }); closeSheet(); toast(`📅 Pagado hasta el ${dayOnly(ms)} ✅${x.free === true ? " (sigue 💝 Gratis siempre)" : ""}`); }
+    catch (e) { err.textContent = "No se pudo guardar: " + (e.code || e.message); }
+  };
 }
 async function changeStatus(id, st) {
   if (st === "bloqueado" && !confirm("¿Bloquear a esta persona? No podrá usar la app hasta que la vuelvas a aprobar.")) return;
@@ -781,6 +822,7 @@ function viewProductos() {
         <div class="s">${esc(p.category || "Sin categoría")} · costo ${usd(p.cost || 0)}${m != null ? ` · <span class="${m >= 0 ? "green" : "red"}">margen ${fmt(m, 0)} %</span>` : ""}</div></div>
         <div class="r"><div class="a">${usd(u.usd)}${unitSh(p.unit) ? "/" + unitSh(p.unit) : ""}</div><div class="s">${u.bs > 0 ? bs(u.bs) + (u.fixedBs ? " fijo" : "") : ""}</div><div class="s ${Number(p.stock) <= Number(p.minStock || 0) ? "red" : ""}">${qtyFmt(p.stock)} ${unitSh(p.unit)} en stock</div></div></div>`; }).join("")}</div>`
       : `<div class="empty">${S.data.products.length ? "Nada con ese filtro." : "Agrega tu primer producto con «➕ Producto»."}</div>`}
+    ${(() => { const oc = S.data.products.filter((p) => p.oculto); return oc.length ? `<h3>🙈 Productos ocultos (${oc.length})</h3><div class="list">${oc.map((p) => `<div class="row"><div class="l"><div class="t">${esc(p.name)}</div><div class="s">Oculto: no sale en caja ni compras, su historial sigue en tus cuentas</div></div><button class="btn sec small" data-act="producto-restaurar" data-id="${esc(p.id)}">Restaurar</button></div>`).join("")}</div>` : ""; })()}
   </div>`;
 }
 
@@ -847,6 +889,7 @@ function viewReportes() {
     <div class="big">${usd(R.gananciaNeta)}</div><div class="sub">${S.tasa > 0 ? bs(R.gananciaNeta * S.tasa) : ""}</div>
   </div>
   <button class="btn big-btn" data-act="cierre">🧮 Cierre de caja de hoy</button><div class="gap"></div>
+  ${capitalCard()}
   <div class="stats">
     <div class="stat"><div class="k">Vendido (${R.n} ventas)</div><div class="v green">${usd(R.ventaUsd)}</div><div class="v2">${bsOnly(R.ventaUsd)}</div></div>
     <div class="stat"><div class="k">Costo de lo vendido</div><div class="v">${usd(R.costoUsd)}</div><div class="v2">${bsOnly(R.costoUsd)}</div></div>
@@ -1008,7 +1051,7 @@ function sheetProducto(id = null, preset = {}) {
     <div class="two">${numField("p-stock", "Hay en stock", "0", numStr(p.stock ?? 0))}${numField("p-min", "Avisar si baja de", "Ej: 5", numStr(p.minStock || ""))}</div>
     <div class="err" id="p-err"></div>
     <button class="btn" id="p-save">Guardar</button>
-    ${id ? `<button class="btn red-b" id="p-del">Borrar producto</button>` : ""}`);
+    ${id ? `<button class="btn red-b" id="p-del">🗑️ Borrar producto</button>` : ""}`);
   const sync = () => {
     const fijo = document.getElementById("p-fijo").checked;
     document.getElementById("p-usdbox").style.display = fijo ? "none" : "";
@@ -1048,7 +1091,20 @@ function sheetProducto(id = null, preset = {}) {
     else fire(F.setDoc(F.doc(userCol("products")), { ...d, createdAt: Date.now() }), "Producto agregado ✅");
     closeSheet();
   });
-  on("p-del", () => { if (!confirm(`¿Borrar «${p.name}»? Las ventas viejas no se borran.`)) return; fire(S.fb.F.deleteDoc(userDoc("products", id)), "Borrado"); closeSheet(); });
+  on("p-del", () => {
+    const conMov = (S.data.sales || []).some((x) => (x.items || []).some((i) => i.productId === id))
+      || (S.data.purchases || []).some((x) => (x.items || []).some((i) => i.productId === id))
+      || (S.data.consumos || []).some((x) => x.productId === id)
+      || Math.abs(Number(p.stock) || 0) > 1e-9;
+    if (conMov) {
+      if (!confirm(`«${p.name}» tiene movimientos o mercancía, así que no se borra de raíz: se oculta para no dañar tus cuentas. Dejará de salir en la caja, productos y compras, pero su historial y ganancia quedan. Lo puedes restaurar en Productos. ¿Ocultarlo?`)) return;
+      fire(S.fb.F.updateDoc(userDoc("products", id), { oculto: true, updatedAt: Date.now() }), "🙈 Producto oculto. Tus cuentas no cambian");
+    } else {
+      if (!confirm(`¿Borrar «${p.name}»? No tiene movimientos, se borra completo.`)) return;
+      fire(S.fb.F.deleteDoc(userDoc("products", id)), "🗑️ Producto borrado");
+    }
+    closeSheet();
+  });
 }
 function sheetSubir() {
   const cats = C.categories(S.data.products);
@@ -1372,7 +1428,7 @@ function sheetAbono(id) {
 function sheetCompra() {
   const lines = [];
   const sups = [...S.data.suppliers].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-  const prods = [...S.data.products].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const prods = S.data.products.filter((p) => !p.oculto).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   if (!prods.length) { toast("Primero agrega tus productos"); return; }
   openSheet("🚚 Compra / reposición", `<label class="f" for="co-sup">Proveedor (opcional)</label><select id="co-sup" class="in"><option value="">— Sin proveedor —</option>${sups.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")}</select>
     <div class="card inner"><label class="f" for="co-p">Producto</label><select id="co-p" class="in">${prods.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (hay ${qtyFmt(p.stock)})</option>`).join("")}</select>
@@ -1455,7 +1511,7 @@ function sheetGasto() {
 // Sale del inventario sin venderse: baja el stock y se pierde solo el costo guardado
 // del producto. No crea venta, fiado ni movimiento de caja.
 function sheetConsumo() {
-  const items = S.data.products.filter((x) => Number(x.stock) > 1e-9).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const items = S.data.products.filter((x) => !x.oculto && Number(x.stock) > 1e-9).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   if (!items.length) { toast("No tienes mercancía en inventario"); return; }
   openSheet("🍽️ Consumo / merma", `<p class="note">Para lo que salió del inventario sin venderse: se lo comieron, se dañó, se venció o lo regalaste. Se descuenta solo el <b>costo</b>, no el precio de venta, y no suma venta ni deuda ni sale de la caja.</p>
     <label class="f" for="cm-prod">Producto</label><select id="cm-prod" class="in">${items.map((x) => `<option value="${esc(x.id)}">${esc(x.name)} — quedan ${qtyFmt(x.stock)}${unitSh(x.unit) ? " " + unitSh(x.unit) : ""}</option>`).join("")}</select>
@@ -1506,6 +1562,175 @@ function borrarConsumo(id) {
   if (prodById(m.productId)) b.update(userDoc("products", m.productId), { stock: F.increment(Number(m.qty) || 0), updatedAt: Date.now() });
   dropOld("consumos", id);
   fire(b.commit(), "Consumo borrado: inventario restaurado");
+}
+
+// ----- 💰 capital y liquidación -----
+// Separar el capital de trabajo (prestado o propio) de la ganancia: cuánto se puede
+// retirar sin descapitalizarse. Todo el historial, no el período de Reportes.
+// Definiciones en calc.js liquidacion() (consumo ya restado en la ganancia vendida
+// y cobrada; gastos se restan una sola vez; Cashea pendiente es por cobrar).
+const CAP_COLS = ["sales", "abonos", "purchases", "gastos", "consumos"];
+const capFull = () => covered(0, CAP_COLS);
+const liquidacionNow = () => C.liquidacion({ products: S.data.products, customers: S.data.customers,
+  sales: hist("sales"), abonos: hist("abonos"), purchases: hist("purchases"),
+  gastos: hist("gastos"), consumos: hist("consumos"), capital: S.data.capital || [] });
+function capitalCard() {
+  const movs = S.data.capital || [];
+  if (!movs.length) return `<div class="card" id="capital-card"><h3>💰 Capital y liquidación</h3>
+    <p class="note">Si empezaste con un capital (ej: te prestaron $22 para comprar mercancía), anótalo aquí. La app separa ese capital de tu ganancia y te dice cuánto puedes retirar sin descapitalizarte. Es de todo el historial, no del período de arriba.</p>
+    <button class="btn" data-act="capital" data-tipo="aporte">💰 Anotar capital inicial</button><div class="gap"></div>
+    <button class="btn sec" data-act="capital-ver">Ver liquidación</button></div>`;
+  const split = C.capitalSplit(movs);
+  const disp = capFull() ? liquidacionNow().disponibleEfectivo : null;
+  const row = (t, v, cls = "") => `<div class="row"><div class="l"><div class="t">${t}</div></div><div class="r"><div class="a ${cls}">${usd(v)}</div><div class="s">${bsOnly(v)}</div></div></div>`;
+  return `<div class="card" id="capital-card"><h3>💰 Capital y liquidación</h3>
+    <div class="list">
+      ${row("Capital total de trabajo", split.neto)}
+      ${row("Capital prestado", split.prestado, split.prestado > 0.004 ? "red" : "")}
+      ${row("Capital propio", split.propio, "green")}
+      ${disp != null ? row("Disponible para retirar de ganancia", disp, "green") : ""}
+    </div>
+    <button class="btn" data-act="capital-ver">💰 Ver liquidación</button></div>`;
+}
+const CAP_LBL = { aporte: "➕ Aporte de capital", retiro_capital: "➖ Retiro de capital", retiro_ganancia: "💸 Retiro de ganancia", pago_capital: "🤝 Pago de capital con ganancia" };
+function capitalHistRows() {
+  const list = [...(S.data.capital || [])].sort((a, b) => (b.at || 0) - (a.at || 0));
+  if (!list.length) return `<div class="empty">Sin movimientos de capital todavía.</div>`;
+  return `<div class="list">${list.map((m) => {
+    const propio = m.dueno === "propio";
+    const lbl = (CAP_LBL[m.tipo] || "💰 Capital") + ((m.tipo === "aporte" || m.tipo === "retiro_capital") ? (propio ? " propio" : " prestado") : "");
+    const sign = m.tipo === "aporte" ? "+" : "−";
+    return `<div class="row ${m.tipo === "aporte" ? "sale" : "fiado"}"><div class="l"><div class="t">${lbl}</div>
+      <div class="s">${whenFmt(m.at)}${m.nota ? " · " + esc(m.nota) : ""} <button class="del" data-cap-del="${esc(m.id)}">borrar</button></div></div>
+      <div class="r"><div class="a ${m.tipo === "aporte" ? "green" : "red"}">${sign}${usd(m.amount)}</div></div></div>`;
+  }).join("")}</div><p class="note">Borrar un movimiento restaura la liquidación a como estaba antes de anotarlo.</p>`;
+}
+function sheetCapital() {
+  openSheet("💰 Capital y liquidación", `<div id="cap-body"><div class="empty">⏳ Cargando todo el historial…</div></div>`);
+  const draw = (warn) => {
+    const body = document.getElementById("cap-body"); if (!body) return;
+    const L = liquidacionNow();
+    const row = (t, v, cls = "", bold = false) => `<div class="row"><div class="l"><div class="t">${bold ? `<b>${t}</b>` : t}</div></div><div class="r"><div class="a ${cls}">${bold ? `<b>${v}</b>` : v}</div></div></div>`;
+    const signed = (n) => `${n >= 0 ? "" : "−"}${usd(Math.abs(n))}`;
+    body.innerHTML = `
+    ${warn ? `<p class="note red">⚠️ Sin internet: puede faltar historial viejo, los números pueden estar incompletos.</p>` : ""}
+    ${!(S.data.capital || []).length ? `<p class="note">Todavía no anotaste capital. Si empezaste con plata prestada o tuya para comprar mercancía, anótala como aporte para que el cuadre sea exacto.</p>` : ""}
+    <div class="list">
+      ${row("Capital aportado", usd(L.aportado))}
+      ${L.retiradoCapital > 0.004 ? row("Retiros de capital", "−" + usd(L.retiradoCapital), "red") : ""}
+      ${row("Capital prestado", signed(L.capitalPrestado), L.capitalPrestado > 0.004 ? "red" : "")}
+      ${row("Capital propio", signed(L.capitalPropio), "green")}
+      ${row("Capital total de trabajo", signed(L.capitalNeto), "", true)}
+      ${row("Mercancía en inventario (a costo)", usd(L.inventario))}
+      ${row("Por cobrar (fiado)", usd(L.porCobrarFiado), L.porCobrarFiado > 0.004 ? "red" : "")}
+      ${L.porCobrarCashea > 0.004 ? row("🛍️ Por cobrar a Cashea", usd(L.porCobrarCashea), "red") : ""}
+      ${row("Efectivo que debería haber", signed(L.efectivo), L.efectivo < -0.004 ? "red" : "")}
+      ${row("Total que deberías tener", signed(L.total), "", true)}
+    </div>
+    <div class="list" style="margin-top:8px">
+      ${row("Ganancia vendida (incluye fiado y Cashea)", signed(L.gananciaVendida), L.gananciaVendida >= 0 ? "green" : "red")}
+      ${row("Ganancia ya cobrada", signed(L.gananciaCobrada), L.gananciaCobrada >= 0 ? "green" : "red")}
+      ${L.consumos > 0.004 ? row("🍽️ Consumo / merma (ya restado arriba)", "−" + usd(L.consumos), "red") : ""}
+      ${row("Gastos", "−" + usd(L.gastos), "red")}
+      ${L.retirosGanancia > 0.004 ? row("Retiros de ganancia ya hechos", "−" + usd(L.retirosGanancia), "red") : ""}
+      ${L.pagosCapital > 0.004 ? row("Pagos de capital con ganancia", "−" + usd(L.pagosCapital), "red") : ""}
+    </div>
+    <div class="preview" style="margin-top:10px">💸 <b>Disponible para retirar sin descapitalizarte: ${usd(L.disponibleEfectivo)}</b>${S.tasa > 0 ? ` · ${bs(L.disponibleEfectivo * S.tasa)}` : ""}<br>
+    Es la ganancia ya cobrada, menos gastos, retiros y pagos de capital anteriores. El capital (${usd(L.capitalNeto)}: ${usd(L.capitalPrestado)} prestado y ${usd(L.capitalPropio)} propio) queda trabajando entre efectivo, inventario y por cobrar.
+    ${L.faltaEfectivo > 0.004 ? `<br><span class="red">Ojo: la ganancia disponible es ${usd(L.disponible)}, pero en efectivo solo debería haber ${usd(Math.max(0, L.efectivo))}. El resto está en mercancía o por cobrar.</span>` : ""}
+    ${L.efectivo < -0.004 ? `<br><span class="red">Ojo: el efectivo sale negativo. Revisa si falta anotar un aporte de capital o si gastaste de más.</span>` : ""}</div>
+    <p class="note">${L.cuadra ? "✅ Cuadra: efectivo + inventario + por cobrar = capital + ganancia vendida − gastos − retiros − pagos de capital." : `⚠️ No cuadra por ${usd(Math.abs(L.diferencia))}. Puede ser stock inicial puesto sin anotar la compra, un ajuste manual de stock o costo, un abono de más o un movimiento borrado. Revisa el historial.`}</p>
+    <button class="btn" data-cap-tipo="retiro_ganancia">💸 Anotar retiro de ganancia</button><div class="gap"></div>
+    <button class="btn sec" data-cap-tipo="pago_capital">🤝 Pagar capital con ganancia</button><div class="gap"></div>
+    <div class="two"><button class="btn sec" data-cap-tipo="aporte">➕ Aporte de capital</button><button class="btn sec" data-cap-tipo="retiro_capital">➖ Retiro de capital</button></div>
+    <h3 style="margin-top:14px">Historial de capital</h3>
+    <div id="cap-hist">${capitalHistRows()}</div>
+    <div class="gap"></div><button class="btn sec" data-close>✖️ Cerrar</button>`;
+    body.querySelectorAll("[data-cap-tipo]").forEach((b) => (b.onclick = () => { if (readOnly()) return sheetPago(); sheetCapitalMov(b.dataset.capTipo); }));
+    body.querySelectorAll("[data-cap-del]").forEach((b) => (b.onclick = () => borrarCapital(b.dataset.capDel)));
+  };
+  loadOld(0, CAP_COLS).then(() => draw(false)).catch(() => draw(true));
+}
+async function borrarCapital(id) {
+  if (readOnly()) return sheetPago();
+  const m = (S.data.capital || []).find((x) => x.id === id); if (!m) return;
+  if (!confirm(`¿Borrar este movimiento (${CAP_LBL[m.tipo] || "capital"} de ${usd(m.amount)})? La liquidación vuelve a como estaba antes.`)) return;
+  try { await S.fb.F.deleteDoc(userDoc("capital", id)); toast("Movimiento borrado: liquidación restaurada"); }
+  catch (e) { toast("No se pudo borrar: " + (e.code || e.message)); return; }
+  if (document.getElementById("cap-body")) sheetCapital();
+}
+function sheetCapitalMov(tipo = "aporte") {
+  const notas = {
+    aporte: "Plata que entra al negocio para trabajar: el capital inicial (ej: los $22 prestados) o un aporte extra. No es ganancia. Di si es prestado (de otra persona) o propio (tuyo).",
+    retiro_capital: "Plata del capital que sacas del negocio (ej: devolver parte de lo prestado). Baja tu capital de trabajo. Di si sale del capital prestado o del propio.",
+    retiro_ganancia: "Ganancia que ya cobraste y te llevas o pasas a tu cuenta. No toca el capital.",
+    pago_capital: "Usas ganancia ya cobrada para pagar parte del capital prestado. Ej: te prestaron $22 y pagas $10 con la ganancia: quedan debiendo $12 y esos $10 pasan a ser capital propio. El capital total no cambia y la plata sale en efectivo para quien te prestó.",
+  };
+  const duenoSel = (tipo === "aporte" || tipo === "retiro_capital")
+    ? `<label class="f" for="f-cdueno">¿De quién es este capital?</label><select id="f-cdueno" class="in">
+        <option value="prestado">Prestado (de otra persona)</option>
+        <option value="propio">Propio (tuyo)</option></select>` : "";
+  openSheet(CAP_LBL[tipo] || CAP_LBL.aporte, `<p class="note">${notas[tipo] || notas.aporte}</p>
+    ${duenoSel}
+    ${numField("f-cusd", "Monto en $", "Ej: 22")}
+    ${numField("f-cbs", "…o monto en Bs", "Ej: 8.800")}
+    <label class="f" for="f-cfecha">Fecha</label><input id="f-cfecha" class="in" type="date" value="${C.dayKey(Date.now())}">
+    <label class="f" for="f-cnota">Nota (opcional)</label><input id="f-cnota" class="in" maxlength="80" placeholder="${tipo === "aporte" ? "Ej: capital que me prestaron" : tipo === "pago_capital" ? "Ej: le pagué parte del capital" : "Ej: se lo pasé a su cuenta"}">
+    <div class="preview" id="f-prev"></div>
+    <div class="err" id="f-err"></div><button class="btn" id="f-ok">Guardar</button>
+    <div class="gap"></div><button class="btn sec" id="f-back">← Volver a la liquidación</button>
+    <div class="gap"></div><button class="btn sec" data-close>✖️ Cerrar</button>`);
+  document.getElementById("f-back").onclick = () => sheetCapital();
+  if ((tipo === "retiro_ganancia" || tipo === "pago_capital") && !capFull()) loadOld(0, CAP_COLS).then(() => prev()).catch(() => prev());
+  const dueno = () => (document.getElementById("f-cdueno")?.value === "propio" ? "propio" : "prestado");
+  const amt = () => { const u = parseNum(val("f-cusd")); if (u > 0) return u; const b = parseNum(val("f-cbs"), { thousandsDot: true }); return b > 0 && S.tasa > 0 ? b / S.tasa : NaN; };
+  const prev = () => {
+    const el = document.getElementById("f-prev"); if (!el) return;
+    const a = amt(), L = liquidacionNow();
+    let extra = "";
+    if (tipo === "aporte") extra = `<br>Capital ${dueno()}: <b>${usd(dueno() === "propio" ? L.capitalPropio : L.capitalPrestado)}</b>${a > 0 ? ` → quedará en <b>${usd((dueno() === "propio" ? L.capitalPropio : L.capitalPrestado) + a)}</b>` : ""}. Capital total: <b>${usd(L.capitalNeto + (a > 0 ? a : 0))}</b>.`;
+    else if (tipo === "retiro_capital") extra = `<br>Capital ${dueno()}: <b>${usd(dueno() === "propio" ? L.capitalPropio : L.capitalPrestado)}</b>${a > 0 ? ` → quedará en <b>${usd((dueno() === "propio" ? L.capitalPropio : L.capitalPrestado) - a)}</b>` : ""}.`;
+    else if (tipo === "pago_capital") extra = capFull() || !S.oldLoading
+      ? `<br>Capital prestado: <b>${usd(L.capitalPrestado)}</b>${a > 0 ? ` → quedará en <b>${usd(L.capitalPrestado - a)}</b>` : ""}. Capital propio: <b>${usd(L.capitalPropio)}</b>${a > 0 ? ` → quedará en <b>${usd(L.capitalPropio + a)}</b>` : ""}.<br>Disponible de ganancia: <b class="green">${usd(L.disponibleEfectivo)}</b>${a > 0 ? ` · después del pago quedará <b>${usd(L.disponibleEfectivo - a)}</b>` : ""}.`
+      : `<br>⏳ Cargando historial para calcular lo disponible…`;
+    else extra = capFull() || !S.oldLoading
+      ? `<br>Disponible para retirar: <b class="green">${usd(L.disponibleEfectivo)}</b>${a > 0 ? ` · después de este retiro quedará <b>${usd(L.disponibleEfectivo - a)}</b>` : ""}.`
+      : `<br>⏳ Cargando historial para calcular lo disponible…`;
+    el.innerHTML = `${a > 0 ? `Monto: <b>${usd(a)}</b> · ${bsOnly(a)}` : "Escribe el monto."}${extra}${!(parseNum(val("f-cusd")) > 0) && parseNum(val("f-cbs"), { thousandsDot: true }) > 0 && !(S.tasa > 0) ? `<br><span class="red">Pon la tasa para usar Bs.</span>` : ""}`;
+  };
+  document.getElementById("ov").addEventListener("input", prev);
+  document.getElementById("ov").addEventListener("change", prev); prev();
+  document.getElementById("f-ok").onclick = async () => {
+    const err = document.getElementById("f-err"); err.textContent = "";
+    const a = amt(); if (!(a > 0)) return (err.textContent = "Escribe el monto.");
+    const fv = val("f-cfecha");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fv)) return (err.textContent = "Pon la fecha.");
+    if (fv > C.dayKey(Date.now())) return (err.textContent = "La fecha no puede ser futura.");
+    if (tipo === "retiro_ganancia" || tipo === "pago_capital") {
+      if (!capFull()) { try { await loadOld(0, CAP_COLS); } catch { return (err.textContent = "No se pudo cargar todo el historial (¿sin internet?). Intenta de nuevo con conexión."); } }
+    }
+    const L = liquidacionNow();
+    if (tipo === "retiro_capital") {
+      const saldo = dueno() === "propio" ? L.capitalPropio : L.capitalPrestado;
+      if (a > saldo + 0.004)
+        return (err.textContent = saldo > 0.004 ? `Tu capital ${dueno()} es ${usd(saldo)}. No puedes retirar más que eso.` : `No tienes capital ${dueno()} anotado. Primero anota el aporte.`);
+    }
+    if (tipo === "retiro_ganancia" || tipo === "pago_capital") {
+      if (tipo === "pago_capital" && a > L.capitalPrestado + 0.004)
+        return (err.textContent = L.capitalPrestado > 0.004 ? `El capital prestado es ${usd(L.capitalPrestado)}. No puedes pagar más que eso.` : "No tienes capital prestado anotado para pagar.");
+      if (a > L.disponibleEfectivo + 0.004)
+        return (err.textContent = L.disponibleEfectivo > 0.004 ? (tipo === "pago_capital" ? `Lo disponible de ganancia es ${usd(L.disponibleEfectivo)}. Más que eso tocaría el capital.` : `Lo disponible para retirar es ${usd(L.disponibleEfectivo)}. Más que eso tocaría el capital.`) : (tipo === "pago_capital" ? "Todavía no hay ganancia cobrada disponible para pagar capital." : "Todavía no hay ganancia cobrada disponible para retirar."));
+    }
+    const btn = document.getElementById("f-ok"); btn.disabled = true;
+    try {
+      const at = fv === C.dayKey(Date.now()) ? Date.now() : C.keyMs(fv) + 12 * 3600e3;
+      const mov = { tipo, amount: r2(a), nota: val("f-cnota").trim().slice(0, 80), tasa: S.tasa || null, at, createdAt: Date.now() };
+      if (tipo === "aporte" || tipo === "retiro_capital") mov.dueno = dueno();
+      await S.fb.F.addDoc(userCol("capital"), mov);
+      toast(tipo === "aporte" ? `💰 Capital ${dueno()} anotado: ${usd(a)}` : tipo === "retiro_ganancia" ? `💸 Retiro de ganancia: ${usd(a)}` : tipo === "pago_capital" ? `🤝 Pago de capital con ganancia: ${usd(a)}` : `Retiro de capital ${dueno()}: ${usd(a)}`);
+      sheetCapital();
+    } catch (e) { btn.disabled = false; err.textContent = e.code || e.message || String(e); }
+  };
 }
 
 // ----- cierre de caja -----
@@ -1693,7 +1918,7 @@ async function scanInto(box, onCode) {
 function sheetScanCaja() {
   openSheet("📷 Escanear producto", `<div id="sc-box"></div><p class="note">Apunta al código de barras. Se agrega al carrito solo.</p>`);
   scanInto(document.getElementById("sc-box"), (code) => {
-    const p = S.data.products.find((x) => String(x.barcode || "") === String(code));
+    const p = S.data.products.find((x) => !x.oculto && String(x.barcode || "") === String(code));
     closeSheet();
     if (p) addProduct(p);
     else if (confirm(`No tienes un producto con el código ${code}. ¿Crearlo?`)) sheetProducto(null, { barcode: code });
@@ -1724,6 +1949,7 @@ export function excelSheets(data, tasa = 0) {
     "Consumo y merma": (data.consumos || []).map((m) => ({ Fecha: d(m.at), Producto: m.productName || "", Cantidad: m.qty, Unidad: m.unit || "unidad", Motivo: C.MOTIVOS_CONSUMO[m.motivo] || m.motivo || "", Nota: m.nota || "", "Costo c/u $": m.unitCost ?? "", "Costo perdido $": C.r2(C.consumoCosto(m)) })),
     Gastos: data.gastos.map((g) => ({ Fecha: d(g.at), Concepto: g.concept, Método: METHODS[g.method]?.label || g.method, Monto: g.amount, Moneda: g.cur, "En $": C.r2(g.usd) })),
     Cierres: data.cierres.map((k) => ({ Día: k.day, Ventas: k.nSales, "Vendido $": k.ventaUsd, "Ganancia neta $": k.gananciaNeta, "Esperado $": k.esperado?.usd, "Esperado Bs": k.esperado?.bs, "Contado $": k.contado?.usd ?? "", "Contado Bs": k.contado?.bs ?? "", "Diferencia $": k.diferencia?.usd ?? "", "Diferencia Bs": k.diferencia?.bs ?? "", "Por cobrar a Cashea $": k.casheaPendienteUsd ?? "", "Consumo/merma $": k.consumoUsd ?? "" })),
+    Capital: (data.capital || []).map((m) => ({ Fecha: d(m.at), Tipo: { aporte: "Aporte", retiro_capital: "Retiro de capital", retiro_ganancia: "Retiro de ganancia", pago_capital: "Pago de capital con ganancia" }[m.tipo] || m.tipo || "", "De quién": (m.tipo === "aporte" || m.tipo === "retiro_capital") ? (m.dueno === "propio" ? "propio" : "prestado") : "", "Monto $": m.amount, Nota: m.nota || "" })),
   };
 }
 async function exportXlsx() {
@@ -1878,7 +2104,7 @@ function sheetEstadoCuenta({ id, app, accent, negocio, cliente, phone, load, mov
 }
 
 // ---------- eventos ----------
-const WRITE_ACTS = new Set(["add", "cobrar", "suelto", "producto-nuevo", "producto", "compra", "subir", "gasto", "consumo", "borrar-consumo", "cliente-nuevo", "save-neg", "borrar-gasto", "import-json", "proveedores", "tasa", "scan-caja"]);
+const WRITE_ACTS = new Set(["add", "cobrar", "suelto", "producto-nuevo", "producto", "producto-restaurar", "compra", "subir", "gasto", "consumo", "borrar-consumo", "capital", "cliente-nuevo", "save-neg", "borrar-gasto", "import-json", "proveedores", "tasa", "scan-caja"]);
 document.addEventListener("click", async (ev) => {
   if (!ev.target.closest) return;
   const cm = ev.target.closest("[data-comma]");
@@ -1913,6 +2139,7 @@ document.addEventListener("click", async (ev) => {
   else if (a === "venta-ver") sheetVentaVer(id);
   else if (a === "producto-nuevo") sheetProducto(null, { name: el.dataset.name || "" });
   else if (a === "producto") { if (readOnly()) return sheetPago(); sheetProducto(id); }
+  else if (a === "producto-restaurar") fire(S.fb.F.updateDoc(userDoc("products", id), { oculto: false, updatedAt: Date.now() }), "Producto restaurado ✅");
   else if (a === "subir") sheetSubir();
   else if (a === "compra") sheetCompra();
   else if (a === "proveedores") sheetProveedores();
@@ -1925,6 +2152,8 @@ document.addEventListener("click", async (ev) => {
   else if (a === "cobro-wa") cobroWa(id);
   else if (a === "pedido") sheetPedido();
   else if (a === "cierre") sheetCierre();
+  else if (a === "capital-ver") sheetCapital();
+  else if (a === "capital") sheetCapitalMov(el.dataset.tipo || "aporte");
   else if (a === "save-neg") fire(S.fb.F.setDoc(settingsRef(), { negocio: val("m-neg").trim() }, { merge: true }), "Nombre guardado ✅");
   else if (a === "export-json") exportJson();
   else if (a === "export-xlsx") exportXlsx();
@@ -1933,6 +2162,8 @@ document.addEventListener("click", async (ev) => {
   else if (a === "save-pago") savePago();
   else if (a === "plan") changePlan(id, Number(el.dataset.m));
   else if (a === "precio") sheetPrecio(id);
+  else if (a === "plan-menos") menosMes(id);
+  else if (a === "plan-fecha") sheetFechaExacta(id);
   else if (a === "st") changeStatus(id, el.dataset.st);
   else if (a === "uso-load") loadUsoAdmin();
       else if (a === "uso-close") { usoState = null; scheduleRender(); }
@@ -1947,7 +2178,7 @@ document.addEventListener("keydown", (ev) => {
   // lector de código USB/Bluetooth: escribe el código + Enter en el buscador
   if (ev.key === "Enter" && ev.target?.id === "c-q") {
     const q = ev.target.value.trim(); if (!q) return;
-    const p = S.data.products.find((x) => String(x.barcode || "") === q) || (C.searchProducts(S.data.products, q).length === 1 ? C.searchProducts(S.data.products, q)[0] : null);
+    const p = S.data.products.find((x) => !x.oculto && String(x.barcode || "") === q) || (C.searchProducts(S.data.products, q).length === 1 ? C.searchProducts(S.data.products, q)[0] : null);
     if (p) { if (readOnly()) return sheetPago(); S.q = ""; ev.target.value = ""; addProduct(p); }
   }
 });

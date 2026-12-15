@@ -136,7 +136,7 @@ export function bultoCalc({ moneda = "bs", total, bultos, porBulto, pct = null, 
     gananciaTotalUsd: enUsd(gananciaTotal), gananciaTotalBs: enBs(gananciaTotal),
     totalVentaUsd: enUsd(totalVenta), totalVentaBs: enBs(totalVenta) };
 }
-export const lowStock = (products) => products.filter((p) => num(p.minStock) > 0 && num(p.stock) <= num(p.minStock)).sort((a, b) => num(a.stock) - num(b.stock));
+export const lowStock = (products) => products.filter((p) => !p.oculto && num(p.minStock) > 0 && num(p.stock) <= num(p.minStock)).sort((a, b) => num(a.stock) - num(b.stock));
 
 /** Subir precios X% (todos o de una categoría). Devuelve [{ id, upd }] solo de los que cambian. */
 export function raisePrices(products, pct, category = null, { roundBs = true } = {}) {
@@ -151,7 +151,7 @@ export function raisePrices(products, pct, category = null, { roundBs = true } =
   }
   return out;
 }
-export const categories = (products) => [...new Set(products.map((p) => (p.category || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+export const categories = (products) => [...new Set(products.filter((p) => !p.oculto).map((p) => (p.category || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
 /** Compra/reposición: suma stock y deja el último costo. */
 export function applyPurchase(product, qty, unitCost) {
@@ -504,10 +504,90 @@ export function inventoryValue(products, tasa) {
   for (const p of products) { const s = Math.max(0, num(p.stock)); cost += s * num(p.cost); sale += s * unitPrice(p, tasa).usd; }
   return { cost: r2(cost), sale: r2(sale) };
 }
+// ---------- 💰 capital y liquidación (todo el historial, no un período) ----------
+/** Separa el capital de trabajo de la ganancia y dice cuánto se puede retirar sin
+ *  descapitalizarse. Espejo de Cuentas de Ventas, adaptado a cómo cuenta Mi Bodega:
+ *  - gananciaVendida = ganancia bruta del reporte (venta − costo de lo vendido)
+ *    MENOS el costo del consumo/merma. Los gastos NO van restados aquí: en Bodega
+ *    la «ganancia neta» del reporte/cierre ya es bruta − gastos − consumo, así que
+ *    usar la neta y restar gastos otra vez sería doble conteo. Aquí los gastos se
+ *    restan una sola vez (en disponible y en el cuadre).
+ *  - gananciaCobrada = la de gananciaPorProducto (todo): ya resta el consumo una
+ *    sola vez, lo fiado cuenta al abonar (lo más viejo primero) y lo de Cashea
+ *    pendiente NO cuenta cobrado hasta marcarlo recibido.
+ *  - efectivo que debería haber (caja + cuentas, todos los métodos) =
+ *    capital neto + cobrado (ventas ya recibidas: total − fiado − Cashea pendiente,
+ *    + abonos) − compras − gastos − retiros de ganancia − pagos de capital.
+ *    Las compras de Bodega no guardan método: se asumen pagadas al recibirlas.
+ *  - Cuadre: efectivo + inventario a costo + por cobrar (fiado + Cashea) =
+ *    capital neto + ganancia vendida − gastos − retiros − pagos de capital.
+ *    Cuadra exacto si el inventario salió de compras anotadas; el stock inicial
+ *    puesto a mano sin compra, ajustes manuales de stock/costo o abonos de más
+ *    salen como diferencia (no se inventa ningún ajuste).
+ *  - Disponible = ganancia cobrada − gastos − retiros − pagos de capital (nunca
+ *    negativo) y no puede pasar del efectivo que debería haber.
+ *  - Capital prestado vs propio: aporte/retiro_capital llevan dueno
+ *    ("prestado"|"propio"); sin dueno cuenta prestado. «Pagar capital con
+ *    ganancia» (pago_capital): prestado −monto, propio +monto (total igual),
+ *    disponible −monto y efectivo −monto. Ej: prestaron $22, gana $10 cobrados
+ *    y los paga: prestado $12, propio $10, total $22, disponible $0. */
+export function capitalSplit(movs = []) {
+  let prestado = 0, propio = 0;
+  for (const m of movs || []) {
+    const a = num(m.amount);
+    if (m.tipo === "aporte") { if (m.dueno === "propio") propio += a; else prestado += a; }
+    else if (m.tipo === "retiro_capital") { if (m.dueno === "propio") propio -= a; else prestado -= a; }
+    else if (m.tipo === "pago_capital") { prestado -= a; propio += a; }
+  }
+  return { prestado: r2(prestado), propio: r2(propio), neto: r2(prestado + propio) };
+}
+export function liquidacion({ products = [], customers = [], sales = [], abonos = [], purchases = [], gastos = [], consumos = [], capital = [] } = {}) {
+  const R = report({ products, sales, gastos, consumos }, "todo");
+  const gp = gananciaPorProducto({ sales, abonos, consumos }, "todo").totals;
+  let aportado = 0, retiradoCapital = 0, retirosGanancia = 0, pagosCapital = 0;
+  let aportadoPrestado = 0, aportadoPropio = 0, retiradoPrestado = 0, retiradoPropio = 0;
+  for (const m of capital || []) {
+    const a = num(m.amount), propio = m.dueno === "propio";
+    if (m.tipo === "aporte") { aportado += a; if (propio) aportadoPropio += a; else aportadoPrestado += a; }
+    else if (m.tipo === "retiro_capital") { retiradoCapital += a; if (propio) retiradoPropio += a; else retiradoPrestado += a; }
+    else if (m.tipo === "retiro_ganancia") retirosGanancia += a;
+    else if (m.tipo === "pago_capital") pagosCapital += a;
+  }
+  const capitalPrestado = aportadoPrestado - retiradoPrestado - pagosCapital;
+  const capitalPropio = aportadoPropio - retiradoPropio + pagosCapital;
+  const capitalNeto = capitalPrestado + capitalPropio;
+  const compras = (purchases || []).reduce((a, c) => a + (c.totalUsd != null ? num(c.totalUsd) : (c.items || []).reduce((x, i) => x + num(i.qty) * num(i.cost), 0)), 0);
+  const cobradoVentas = (sales || []).reduce((a, s) => a + Math.max(0, num(s.totalUsd) - Math.max(0, num(s.fiadoUsd)) - casheaPendiente(s)), 0);
+  const abonosTotal = (abonos || []).reduce((a, x) => a + num(x.usd), 0);
+  const cobradoTotal = cobradoVentas + abonosTotal;
+  const inventario = inventoryValue(products, 0).cost;
+  const porCobrarFiado = Object.values(debts(customers, sales, abonos)).reduce((a, d) => a + Math.max(0, d.balance), 0);
+  const porCobrarCashea = (sales || []).reduce((a, s) => a + casheaPendiente(s), 0);
+  const porCobrar = porCobrarFiado + porCobrarCashea;
+  const gananciaVendida = R.gananciaBruta - R.consumoUsd;
+  const efectivo = capitalNeto + cobradoTotal - compras - R.gastosUsd - retirosGanancia - pagosCapital;
+  const total = efectivo + inventario + porCobrar;
+  const deberia = capitalNeto + gananciaVendida - R.gastosUsd - retirosGanancia - pagosCapital;
+  const disponible = Math.max(0, gp.gananciaCobrada - R.gastosUsd - retirosGanancia - pagosCapital);
+  const disponibleEfectivo = Math.min(disponible, Math.max(0, efectivo));
+  return { aportado: r2(aportado), retiradoCapital: r2(retiradoCapital), capitalNeto: r2(capitalNeto),
+    retirosGanancia: r2(retirosGanancia), pagosCapital: r2(pagosCapital),
+    aportadoPrestado: r2(aportadoPrestado), aportadoPropio: r2(aportadoPropio),
+    retiradoPrestado: r2(retiradoPrestado), retiradoPropio: r2(retiradoPropio),
+    capitalPrestado: r2(capitalPrestado), capitalPropio: r2(capitalPropio),
+    inventario: r2(inventario), porCobrar: r2(porCobrar), porCobrarFiado: r2(porCobrarFiado), porCobrarCashea: r2(porCobrarCashea),
+    efectivo: r2(efectivo), total: r2(total), deberia: r2(deberia),
+    diferencia: r2(total - deberia), cuadra: Math.abs(total - deberia) <= 0.01,
+    vendido: R.ventaUsd, compras: r2(compras), cobradoTotal: r2(cobradoTotal), cobradoVentas: r2(cobradoVentas), abonosTotal: r2(abonosTotal),
+    gananciaVendida: r2(gananciaVendida), gananciaCobrada: gp.gananciaCobrada, gananciaNeta: R.gananciaNeta,
+    consumos: R.consumoUsd, gastos: R.gastosUsd, disponible: r2(disponible), disponibleEfectivo: r2(disponibleEfectivo),
+    faltaEfectivo: r2(disponible - disponibleEfectivo) };
+}
 export function searchProducts(products, q) {
   const t = String(q || "").trim().toLowerCase();
-  if (!t) return products;
-  return products.filter((p) => (p.name || "").toLowerCase().includes(t) || (p.category || "").toLowerCase().includes(t) || (p.barcode && String(p.barcode) === t));
+  const vis = products.filter((p) => !p.oculto);
+  if (!t) return vis;
+  return vis.filter((p) => (p.name || "").toLowerCase().includes(t) || (p.category || "").toLowerCase().includes(t) || (p.barcode && String(p.barcode) === t));
 }
 
 // ---------- 📅 fecha prometida de pago («Me paga el…») ----------
@@ -581,6 +661,7 @@ export function sugerirCompra(products = [], sales = [], { cobertura = 7, dias =
   for (const s of rec) for (const i of s.items || []) if (i.productId) sold[i.productId] = (sold[i.productId] || 0) + num(i.qty);
   const items = [];
   for (const p of products) {
+    if (p.oculto) continue;
     const stock = num(p.stock), min = num(p.minStock), avg = span > 0 ? (sold[p.id] || 0) / span : 0;
     const quedan = avg > 0 ? Math.max(0, stock) / avg : Infinity;
     const bajo = min > 0 && stock <= min, pronto = avg > 0 && quedan <= 7;

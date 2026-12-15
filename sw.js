@@ -1,8 +1,8 @@
 // Service worker: guarda la "cáscara" de la app para que abra rápido y sin internet.
-const CACHE = "mi-bodega-v12";
+const CACHE = "mi-bodega-v14";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./calc.js", "./firebase-config.js", "./plan.js", "./share.js", "./qr.js", "./manifest.json",
-  "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png",
+  "./icons/icon-192.png", "./icons/icon-512.png", "./icons/icon-maskable-512.png", "./icons/apple-touch-icon.png",
 ];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
