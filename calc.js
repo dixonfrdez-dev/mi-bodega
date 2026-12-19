@@ -294,11 +294,35 @@ export function buildAbono({ customer, method, amount, tasa, at = Date.now() }) 
   if (!(usd > 0)) throw new Error("Escribe cuánto pagó.");
   return { at, customerId: customer.id, customerName: customer.name, method, cur: curOf(method), amount: r2(amount), usd: r4(usd), tasa: tasa || null };
 }
-export function cobroMessage({ negocio = "la bodega", name, balanceUsd, tasa, tasaLabel = "tasa BCV" }) {
+/** Saludo según la hora del teléfono: 5–11 buenos días, 12–18 buenas tardes, resto buenas noches. */
+export function saludoPorHora(hora = new Date().getHours()) {
+  const h = hora instanceof Date ? hora.getHours() : Number(hora);
+  if (h >= 5 && h < 12) return "Buenos días";
+  if (h >= 12 && h < 19) return "Buenas tardes";
+  return "Buenas noches";
+}
+/** Plantilla predeterminada: reproduce el mensaje de siempre. El usuario puede cambiarla
+ *  (ej. empezar con {saludo} en vez de Hola, o escribir su propio «Buenos días» fijo).
+ *  Mi Bodega no guarda datos de Pago Móvil/transferencia del negocio, así que no hay {datos_pago}. */
+export const MENSAJE_COBRO_DEFAULT = "Hola {nombre}, te escribo de {negocio}. {deuda}. {cierre}";
+export const cleanMensajeCobro = (v) => String(v ?? "").trim().slice(0, 1000);
+export function cobroMessage({ negocio = "la bodega", name, balanceUsd, tasa, tasaLabel = "tasa BCV", plantilla = "", hora } = {}) {
+  const f2 = (n) => n.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const b = r2(balanceUsd);
-  const usdS = "$" + b.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const bsS = tasa > 0 ? ` (Bs ${(b * tasa).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} a ${tasaLabel} de hoy)` : "";
-  return `Hola ${name}, te escribo de ${negocio}. Tienes pendiente ${usdS}${bsS}. Cuando puedas me avisas para abonar. ¡Gracias! 🙏`;
+  const usdS = "$" + f2(b);
+  const bsS = tasa > 0 ? ` (Bs ${f2(b * tasa)} a ${tasaLabel} de hoy)` : "";
+  const vars = {
+    saludo: saludoPorHora(hora),
+    nombre: String(name ?? ""),
+    negocio: String(negocio ?? ""),
+    monto: usdS,
+    monto_bs: tasa > 0 ? `Bs ${f2(b * tasa)}` : "",
+    deuda: `Tienes pendiente ${usdS}${bsS}`,
+    cierre: "Cuando puedas me avisas para abonar. ¡Gracias! 🙏",
+  };
+  const tpl = cleanMensajeCobro(plantilla) || MENSAJE_COBRO_DEFAULT;
+  return tpl.replace(/\{(saludo|nombre|negocio|monto_bs|monto|deuda|cierre)\}/g, (_, k) => vars[k])
+    .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 // ---------- gastos ----------

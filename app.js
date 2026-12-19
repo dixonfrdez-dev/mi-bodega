@@ -49,7 +49,7 @@ const S = {
   fb: null, user: null, profile: null, isAdmin: false,
   data: Object.fromEntries(COLS.map((c) => [c, []])),
   tasa: 0, rateSource: "bcv_usd", rateDate: null, manualTasa: 0, rateErr: false, rateLoading: false,
-  negocio: "", fondo: { usd: 0, bs: 0 },
+  negocio: "", mensajeCobro: "", fondo: { usd: 0, bs: 0 },
   period: "hoy", tab: "caja", q: "", prodQ: "", prodCat: "", unsub: [], adminUsers: [], adminUnsub: null, deferredPrompt: null,
   cart: (() => { try { return JSON.parse(localStorage.getItem("mb-cart") || "[]"); } catch { return []; } })(),
   pago: P.cleanPago(null), pagoPrice: null,
@@ -145,6 +145,11 @@ function pickEstilo(next) {
   applyEstilo(next); closeSheet(); toast(`Estilo ${ESTILOS[next].label} ${ESTILOS[next].icon}`);
   if (S.fb && S.user && canUse() && !readOnly()) S.fb.F.setDoc(settingsRef(), { estilo: next }, { merge: true }).catch(() => {});
 }
+
+// ---------- ✏️ mensaje de cobro editable (plantilla en settings.mensajeCobro) ----------
+export const saludoPorHora = C.saludoPorHora;
+export const MENSAJE_COBRO_DEFAULT = C.MENSAJE_COBRO_DEFAULT;
+export const cleanMensajeCobro = C.cleanMensajeCobro;
 
 // ---------- tasa automática (ve.dolarapi.com) ----------
 export const RATE_SOURCES = {
@@ -431,6 +436,7 @@ function startDataIfAllowed() {
     S.rateDate = d.rateDate || null;
     S.manualTasa = Number(d.manualTasa) || 0;
     S.negocio = String(d.negocio || "");
+    S.mensajeCobro = C.cleanMensajeCobro(d.mensajeCobro);
     S.fondo = { usd: Number(d.fondo?.usd) || 0, bs: Number(d.fondo?.bs) || 0 };
     if (d.base && typeof d.base === "object" && Number.isFinite(Number(d.base.asOf)) && (!S.base || Number(d.base.asOf) >= S.base.asOf)) S.base = { asOf: Number(d.base.asOf), c: d.base.c || {} };
     ensureBase();
@@ -448,7 +454,7 @@ function scheduleRender() { clearTimeout(rt); rt = setTimeout(render, 40); }
 let authMode = "login";
 function renderAuth(msg = "", ok = "") {
   $app.innerHTML = `<div class="auth">${estiloFloat()}
-    <div class="logo"><img src="icon-192.png" alt=""><h1>Mi Bodega</h1><p>Caja, inventario, fiado y cierre del día 🏪</p></div>
+    <div class="logo"><img src="icons/icon-192.png" alt=""><h1>Mi Bodega</h1><p>Caja, inventario, fiado y cierre del día 🏪</p></div>
     <div class="card">
       <div class="switch"><button data-mode="login" class="${authMode === "login" ? "on" : ""}">Entrar</button><button data-mode="signup" class="${authMode === "signup" ? "on" : ""}">Crear cuenta</button></div>
       ${authMode === "signup" ? `<label class="f" for="a-name">Tu nombre</label><input id="a-name" class="in" autocomplete="name" placeholder="Ej: José">` : ""}
@@ -697,7 +703,7 @@ function stopAdmin() { if (S.adminUnsub) { try { S.adminUnsub(); } catch {} S.ad
 function renderWaiting() {
   const blocked = S.profile?.status === "bloqueado";
   const waAviso = blocked ? "" : P.avisoAprobacionLink(S.pago?.whatsapp, APP_NAME, S.user.email);
-  $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icon-192.png" alt=""><h1>Mi Bodega</h1></div>
+  $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icons/icon-192.png" alt=""><h1>Mi Bodega</h1></div>
     <div class="card center-msg"><div class="em">${blocked ? "🚫" : "⏳"}</div>
       <h2>${blocked ? "Tu acceso está bloqueado" : "Esperando aprobación"}</h2>
       <p class="note">${blocked ? "El administrador te quitó el acceso. Habla con él si crees que es un error." : `Hola ${esc(S.profile?.name || "")}, tu cuenta (<b>${esc(S.user.email)}</b>) ya está creada. Cuando el administrador te apruebe, esta pantalla se abrirá sola.`}</p>
@@ -719,7 +725,7 @@ function render() {
   const views = { caja: viewCaja, productos: viewProductos, fiado: viewFiado, reportes: viewReportes, mas: viewMas, admin: () => (S.isAdmin ? viewAdmin() : viewCaja()) };
   const body = (views[S.tab] || viewCaja)();
   $app.innerHTML = `<div class="wrap">
-    <div class="topbar"><div class="brand"><img src="icon-192.png" alt=""><span class="bn">${esc(negocio())}</span></div>
+    <div class="topbar"><div class="brand"><img src="icons/icon-192.png" alt=""><span class="bn">${esc(negocio())}</span></div>
       <div class="tb-r"><button class="btn sec small share-top" data-share aria-label="Compartir la app">📤<span class="share-lbl"> Compartir</span></button>${estiloBtn()}<button class="btn sec small" data-act="logout">Salir</button></div></div>
     ${S.tab !== "admin" ? planBar() : ""}
     ${body}
@@ -834,6 +840,7 @@ function viewFiado() {
   return `<div class="card hero"><div class="label">Te deben en total</div><div class="big">${usd(total)}</div><div class="sub">${S.tasa > 0 ? bs(total * S.tasa) + " a la tasa de hoy" : ""}</div>${baseReady() ? "" : `<div class="sub">⏳ Sumando fiados de meses anteriores… (necesita internet)</div>`}</div>
   ${cobrosCard()}
   <div class="card"><div class="cart-h"><h2>📒 Clientes</h2><button class="btn small" data-act="cliente-nuevo">+ Cliente</button></div>
+  <button class="btn small sec" data-act="mensaje-cobro" style="margin-bottom:10px">✏️ Mensaje de cobro ${S.mensajeCobro ? "✅" : "(predeterminado)"}</button>
   ${d.length ? `<div class="list">${d.map((x) => `<div class="row tap ${x.balance > 0.004 ? "fiado" : "sale"}" data-act="cliente" data-id="${esc(x.id)}">
     <div class="l"><div class="t">${esc(x.name)}</div><div class="s">Fiado ${usd(x.fiado)} · abonó ${usd(x.paid)}</div></div>
     <div class="r">${x.balance > 0.004 ? `<div class="a red">Debe ${usd(x.balance)}</div><div class="s">${S.tasa > 0 ? bs(x.balance * S.tasa) : ""}</div>${promesaTag(x)}` : `<span class="tag g">Al día</span>`}</div></div>`).join("")}</div>`
@@ -1317,7 +1324,7 @@ function sheetCliente(id) {
     ...H.sales.filter((s) => s.fiadoUsd > 0).map((s) => ({ at: s.at, t: "fiado", usd: s.fiadoUsd, txt: (s.items || []).map((i) => i.name).slice(0, 3).join(", "), id: s.id })),
     ...H.abonos.map((a) => ({ at: a.at, t: "abono", usd: a.usd, txt: `${METHODS[a.method]?.label || a.method} ${inCur(a.amount, a.cur)}`, id: a.id })),
   ].sort((a, b) => b.at - a.at);
-  const msg = C.cobroMessage({ negocio: negocio(), name: cust.name, balanceUsd: D.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short });
+  const msg = C.cobroMessage({ negocio: negocio(), name: cust.name, balanceUsd: D.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short, plantilla: S.mensajeCobro });
   const wa = P.waLink(cust.phone, msg) || "https://wa.me/?text=" + encodeURIComponent(msg);
   openSheet(`📒 ${esc(cust.name)}`, `<div class="pay-total"><div class="label">${D.balance > 0.004 ? "Debe" : "Al día"}</div><div class="big ${D.balance > 0.004 ? "red" : "green"}">${usd(Math.max(0, D.balance))}</div><div class="sub">${S.tasa > 0 && D.balance > 0.004 ? bs(D.balance * S.tasa) + " a la tasa de hoy" : ""}</div></div>
     ${D.balance > 0.004 ? (() => { const i = promesaInfo(cust.promesa); return `<p class="note" id="cl-promline">${i ? `📅 Prometió pagar: <b class="${i.cls === "atrasado" ? "red" : ""}">${esc(i.dia)}</b> (${esc(i.label)})${cust.promesaNota ? " · " + esc(cust.promesaNota) : ""} <button class="link" id="cl-prom">Cambiar</button><button class="link" id="cl-promx">Quitar</button>` : `Sin fecha de pago <button class="link" id="cl-prom">📅 Poner fecha</button>`}</p>`; })() : ""}
@@ -1370,10 +1377,43 @@ function sheetPromesa(id) {
     closeSheet();
   });
 }
+const MENSAJE_VARS = [["saludo", "Buenos días / tardes / noches según la hora"], ["nombre", "Nombre del cliente"], ["negocio", "Nombre de tu negocio"], ["monto", "Lo que debe en $"], ["monto_bs", "Lo que debe en Bs"], ["deuda", "Frase completa de la deuda"], ["cierre", "Frase final de gracias"]];
+function sheetMensajeCobro(back) {
+  openSheet("✏️ Mensaje de cobro", `<p class="note">Este texto queda guardado y se usa cada vez que cobras por WhatsApp. Escribe lo que quieras: si pones <b>{saludo}</b> saluda solo según la hora, o escribe tu propio «Buenos días» fijo.</p>
+    <label class="f" for="mc-text">Tu mensaje predeterminado</label>
+    <textarea id="mc-text" class="in" rows="7">${esc(S.mensajeCobro || C.MENSAJE_COBRO_DEFAULT)}</textarea>
+    <p class="note" style="margin:8px 0 2px">Toca para insertar en el texto:</p>
+    <div class="chips2">${MENSAJE_VARS.map(([k, d]) => `<button type="button" class="chip2" data-mc-var="${k}" title="${esc(d)}">{${k}}</button>`).join("")}</div>
+    <p class="note">${MENSAJE_VARS.map(([k, d]) => `<b>{${k}}</b> ${esc(d)}`).join(" · ")}</p>
+    <label class="f">Vista previa (cliente de ejemplo)</label>
+    <div id="mc-preview" class="note" style="white-space:pre-wrap;border:1px solid var(--border);border-radius:10px;padding:10px"></div>
+    <div class="err" id="f-err"></div>
+    <button class="btn" id="mc-ok">Guardar mensaje</button><div class="gap"></div>
+    <button class="btn sec" id="mc-reset">↩️ Restablecer el mensaje predeterminado</button>`);
+  const ta = document.getElementById("mc-text"), prev = document.getElementById("mc-preview");
+  const draw = () => { prev.textContent = C.cobroMessage({ negocio: negocio(), name: "Carmen", balanceUsd: 10, tasa: S.tasa > 0 ? S.tasa : 400, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short, plantilla: ta.value }); };
+  ta.addEventListener("input", draw); draw();
+  document.querySelectorAll("[data-mc-var]").forEach((btn) => btn.onclick = () => {
+    const ins = `{${btn.dataset.mcVar}}`, a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? ta.value.length;
+    ta.value = ta.value.slice(0, a) + ins + ta.value.slice(b); ta.focus();
+    try { ta.setSelectionRange(a + ins.length, a + ins.length); } catch {}
+    draw();
+  });
+  const save = async (texto, msg) => {
+    try { await S.fb.F.setDoc(settingsRef(), { mensajeCobro: texto }, { merge: true }); S.mensajeCobro = texto; toast(msg); if (back) back(); else closeSheet(); }
+    catch (e) { document.getElementById("f-err").textContent = e.code || e.message; }
+  };
+  document.getElementById("mc-ok").onclick = () => {
+    const t = C.cleanMensajeCobro(ta.value);
+    if (!t) return (document.getElementById("f-err").textContent = "Escribe el mensaje o toca «Restablecer».");
+    save(t === C.MENSAJE_COBRO_DEFAULT ? "" : t, "Mensaje de cobro guardado ✅");
+  };
+  document.getElementById("mc-reset").onclick = () => { ta.value = C.MENSAJE_COBRO_DEFAULT; draw(); save("", "Mensaje predeterminado restablecido ↩️"); };
+}
 function cobroWa(id) {
   const D = debtsNow()[id]; if (!D) return;
   const cust = S.data.customers.find((c) => c.id === id) || { id, name: D.name };
-  const msg = C.cobroMessage({ negocio: negocio(), name: cust.name, balanceUsd: D.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short });
+  const msg = C.cobroMessage({ negocio: negocio(), name: cust.name, balanceUsd: D.balance, tasa: S.tasa, tasaLabel: S.rateSource === "manual" ? "la tasa" : RATE_SOURCES[S.rateSource].short, plantilla: S.mensajeCobro });
   window.open(P.waLink(cust.phone, msg) || "https://wa.me/?text=" + encodeURIComponent(msg), "_blank", "noopener");
 }
 export function bodegaMovs(H) {
@@ -2104,7 +2144,7 @@ function sheetEstadoCuenta({ id, app, accent, negocio, cliente, phone, load, mov
 }
 
 // ---------- eventos ----------
-const WRITE_ACTS = new Set(["add", "cobrar", "suelto", "producto-nuevo", "producto", "producto-restaurar", "compra", "subir", "gasto", "consumo", "borrar-consumo", "capital", "cliente-nuevo", "save-neg", "borrar-gasto", "import-json", "proveedores", "tasa", "scan-caja"]);
+const WRITE_ACTS = new Set(["add", "cobrar", "suelto", "producto-nuevo", "producto", "producto-restaurar", "compra", "subir", "gasto", "consumo", "borrar-consumo", "capital", "cliente-nuevo", "mensaje-cobro", "save-neg", "borrar-gasto", "import-json", "proveedores", "tasa", "scan-caja"]);
 document.addEventListener("click", async (ev) => {
   if (!ev.target.closest) return;
   const cm = ev.target.closest("[data-comma]");
@@ -2150,6 +2190,7 @@ document.addEventListener("click", async (ev) => {
   else if (a === "cliente-nuevo") sheetClienteNuevo();
   else if (a === "cliente") sheetCliente(id);
   else if (a === "cobro-wa") cobroWa(id);
+  else if (a === "mensaje-cobro") sheetMensajeCobro();
   else if (a === "pedido") sheetPedido();
   else if (a === "cierre") sheetCierre();
   else if (a === "capital-ver") sheetCapital();
