@@ -454,7 +454,7 @@ function scheduleRender() { clearTimeout(rt); rt = setTimeout(render, 40); }
 let authMode = "login";
 function renderAuth(msg = "", ok = "") {
   $app.innerHTML = `<div class="auth">${estiloFloat()}
-    <div class="logo"><img src="icons/icon-192.png" alt=""><h1>Mi Bodega</h1><p>Caja, inventario, fiado y cierre del día 🏪</p></div>
+    <div class="logo"><img src="icon-192.png" alt=""><h1>Mi Bodega</h1><p>Caja, inventario, fiado y cierre del día 🏪</p></div>
     <div class="card">
       <div class="switch"><button data-mode="login" class="${authMode === "login" ? "on" : ""}">Entrar</button><button data-mode="signup" class="${authMode === "signup" ? "on" : ""}">Crear cuenta</button></div>
       ${authMode === "signup" ? `<label class="f" for="a-name">Tu nombre</label><input id="a-name" class="in" autocomplete="name" placeholder="Ej: José">` : ""}
@@ -703,7 +703,7 @@ function stopAdmin() { if (S.adminUnsub) { try { S.adminUnsub(); } catch {} S.ad
 function renderWaiting() {
   const blocked = S.profile?.status === "bloqueado";
   const waAviso = blocked ? "" : P.avisoAprobacionLink(S.pago?.whatsapp, APP_NAME, S.user.email);
-  $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icons/icon-192.png" alt=""><h1>Mi Bodega</h1></div>
+  $app.innerHTML = `<div class="auth">${estiloFloat()}<div class="logo"><img src="icon-192.png" alt=""><h1>Mi Bodega</h1></div>
     <div class="card center-msg"><div class="em">${blocked ? "🚫" : "⏳"}</div>
       <h2>${blocked ? "Tu acceso está bloqueado" : "Esperando aprobación"}</h2>
       <p class="note">${blocked ? "El administrador te quitó el acceso. Habla con él si crees que es un error." : `Hola ${esc(S.profile?.name || "")}, tu cuenta (<b>${esc(S.user.email)}</b>) ya está creada. Cuando el administrador te apruebe, esta pantalla se abrirá sola.`}</p>
@@ -725,7 +725,7 @@ function render() {
   const views = { caja: viewCaja, productos: viewProductos, fiado: viewFiado, reportes: viewReportes, mas: viewMas, admin: () => (S.isAdmin ? viewAdmin() : viewCaja()) };
   const body = (views[S.tab] || viewCaja)();
   $app.innerHTML = `<div class="wrap">
-    <div class="topbar"><div class="brand"><img src="icons/icon-192.png" alt=""><span class="bn">${esc(negocio())}</span></div>
+    <div class="topbar"><div class="brand"><img src="icon-192.png" alt=""><span class="bn">${esc(negocio())}</span></div>
       <div class="tb-r"><button class="btn sec small share-top" data-share aria-label="Compartir la app">📤<span class="share-lbl"> Compartir</span></button>${estiloBtn()}<button class="btn sec small" data-act="logout">Salir</button></div></div>
     ${S.tab !== "admin" ? planBar() : ""}
     ${body}
